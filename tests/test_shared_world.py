@@ -172,6 +172,7 @@ def test_world_configuration_rejects_invalid_resource_and_limits() -> None:
         WorldConfig(seed=0, max_steps=100_001)
 
 
+@pytest.mark.integration
 def test_cli_resume_keeps_run_identity_and_advances_existing_state(tmp_path, monkeypatch) -> None:
     first_path = tmp_path / "first.json"
     resumed_path = tmp_path / "resumed.json"
