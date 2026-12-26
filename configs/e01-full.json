@@ -1,0 +1,11 @@
+{
+  "episodes": 10000,
+  "seeds": [11, 23, 37, 41, 53],
+  "symbols": 4,
+  "hidden_size": 32,
+  "learning_rate": 0.01,
+  "baseline_rate": 0.05,
+  "eval_episodes": 2000,
+  "eval_interval": 200,
+  "device": "auto"
+}

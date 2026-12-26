@@ -1,0 +1,2 @@
+-r requirements-lock-common.txt
+torch==2.12.1
