@@ -6,7 +6,9 @@
 
 **Correction.** Moved the observation and action contracts into `world_contracts.py`, moved tabular action selection and learning into per-individual `TabularQPolicy`, and changed SharedWorld to delegate through an injectable `IndividualPolicy` protocol. Format version 2 snapshots store tagged per-agent policy state. The default Q implementation is registered for resume; custom injected policy types currently run in memory and require a serializer registration to resume. A deterministic contract test confirms the world delegates both action selection and updates to an injected policy.
 
-**Validation observation.** Full local validation passed: 47 tests, Ruff and MyPy. Earlier benchmark numbers describe the pre-decoupling engine and are superseded; a fresh three-seed benchmark against the committed implementation is pending.
+**Validation observation.** Full local validation passed: 47 tests, Ruff and MyPy. Earlier benchmark numbers describe the pre-decoupling engine and are superseded; the committed implementation was benchmarked below.
+
+**Final benchmark observation.** Four agents ran for 100 steps on seeds 11, 23, and 37 at commit `c67763e3afcb239bc7fe948ec5a31b83aa61f806`, each with a clean worktree. Throughput was 1,580–1,604 steps/s (mean 1,591); latency was 0.623–0.633 ms/step; traced Python allocation peak was 235,343–242,210 bytes; serialized state was 111,531–114,316 bytes. Each run includes result JSON, format-version-2 snapshot, and a manifest. All result and snapshot hashes verified. `tracemalloc` excludes native allocator and GPU memory.
 
 ## 2026-12-26 — Persistent SharedWorld and procedural-rule extension
 
@@ -16,7 +18,7 @@
 
 **Live persistence observation.** The UI saved `results/live-world-ui-check-20261226.json` with seed 41, run ID `world-20261226T060312Z-75d95f4a`, and step 1. The CLI resumed it to step 2 in a distinct output file. Both snapshot manifests have valid SHA-256 hashes, clean worktree status, and commit `0137649`; both files retain the same run ID. This verifies execution identity through the actual UI save and CLI resume path.
 
-**Benchmark observation.** `scripts/benchmark_shared_world.py` measured four-agent, 100-step CPU runs for seeds 11, 23, and 37. The first profile at `41ea4da` was superseded after the Q-state encoder was made independent of map-specific node names. The final profile at `3b9dcaf` recorded throughput of 1,098–1,167 steps/s (mean 1,129), latency 0.857–0.910 ms/step, traced Python allocation peak 235,647–241,658 bytes, and serialized state size 111,019–113,804 bytes. It saved each benchmark plus a state snapshot and hash manifest. The memory metric excludes native allocations and GPU memory. All three final benchmark manifests record a clean worktree and have valid artifact hashes.
+**Benchmark observation (historical, superseded).** The pre-decoupling profile at `3b9dcaf` recorded throughput of 1,098–1,167 steps/s (mean 1,129), latency 0.857–0.910 ms/step, traced Python allocation peak 235,647–241,658 bytes, and serialized state size 111,019–113,804 bytes. It saved each benchmark plus a state snapshot and hash manifest. The memory metric excludes native allocations and GPU memory. These values were superseded by the policy-decoupled benchmark above.
 
 **Procedural-rule observation.** E03A ran each of `linear_shift`, `scaled_shift`, and `xor_shift` on seeds 11, 23, and 37 (nine runs). Replay achieved 1.0 observed accuracy and retention but 0.0 held-out entity accuracy in all runs. Sequential accuracy/retention/forgetting were 0.25/0.0/1.0 for linear and scaled; for xor they were 1/3, 1/9, and 8/9. No group generalized to the held-out entity categories. These runs test within-rule performance; they do not test transfer from one rule to another.
 
