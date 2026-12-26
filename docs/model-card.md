@@ -14,7 +14,7 @@ Twenty short original English educational documents authored for Genesis and mar
 
 ## Observed limits
 
-The test split contains only 239 tokens. A smoothed train unigram baseline had lower test loss than the trained neural model on both CPU (4.495 versus 6.143) and RTX 3050 CUDA (4.495 versus 6.081). Generated strings contained malformed UTF-8 replacement characters and fragments. Exact expected-term accuracy on three test-set factual probes was 0/3 on both devices. These results do not support reliable language, factuality, paraphrase, or reasoning claims. The CPU process peak working set was 277.8 MiB; the CUDA process peak was 1,255.6 MiB including Python and PyTorch runtime overhead. CUDA allocator peak was 21.0 MiB during training.
+The test split contains only 239 tokens. A smoothed train unigram baseline had lower test loss than the trained neural model on both CPU (4.495 versus 6.143) and RTX 3050 CUDA (4.495 versus 6.081). Generated strings contained malformed UTF-8 replacement characters and fragments. Exact expected-term accuracy on three test-set factual probes was 0/3 on both devices. These results do not support reliable language, factuality, paraphrase, or reasoning claims. The final CPU process peak working set was 277.4 MiB; the CUDA process peak was 1,255.6 MiB including Python and PyTorch runtime overhead. CUDA allocator peak was 21.0 MiB during training.
 
 ## Individual memory
 
