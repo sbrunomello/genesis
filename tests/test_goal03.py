@@ -1,0 +1,51 @@
+from __future__ import annotations
+
+import pytest
+
+from genesis.cognitive_core import IndividualMemory, Observation
+from genesis.experiments_goal03 import run_e03a, run_e03b
+
+
+def test_structured_memory_is_owner_scoped_and_validates_sources() -> None:
+    alice = IndividualMemory("alice")
+    bob = IndividualMemory("bob")
+    fact = Observation("sensor", "stone", "color", "blue")
+    alice.observe(fact)
+    assert alice.query("stone", "color") == "blue"
+    assert bob.query("stone", "color") is None
+    with pytest.raises(ValueError):
+        Observation("", "stone", "color", "blue")
+
+
+def test_e03a_is_bounded_and_records_distinct_control_groups(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = run_e03a(seed=4, phases=2, facts_per_phase=3, updates_per_phase=2)
+    assert result["groups"] == [
+        "frozen",
+        "sequential_neural",
+        "neural_replay",
+        "external_memory",
+        "hybrid",
+    ]
+    assert len(result["phase_metrics"]) == 2
+    assert (tmp_path / result["artifact"]).exists()
+
+
+@pytest.mark.parametrize(
+    "condition,expected", [("silent", 1), ("random", 1), ("useful", 4), ("oracle", 4)]
+)
+def test_e03b_communication_intervention_changes_shared_access(
+    tmp_path, monkeypatch, condition, expected
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = run_e03b(seed=5, agents=4, condition=condition, steps=2)
+    assert result["resource_collected"] == expected
+    assert result["emergence_claim"] is False
+
+
+def test_e03b_persistence_refuses_overwrite(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "saved.json"
+    run_e03b(seed=5, agents=2, condition="useful", steps=1, persist=output)
+    with pytest.raises(FileExistsError):
+        run_e03b(seed=5, agents=2, condition="useful", steps=1, persist=output)

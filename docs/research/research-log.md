@@ -1,5 +1,17 @@
 # Research log
 
+## 2026-12-26 — Goal 03 implementation and initial runs
+
+**Preparation.** Verified PR #1 (Goal 02) was merged on GitHub. Fetched `origin/main`, fast-forwarded local `main` from `dde2a47` to `a918fa1`, and created `feature/goal-03-cognitive-evolution` with a clean worktree.
+
+**Decision.** Added a canonical project charter and architecture-independent structured-memory primitives. Kept Genesis LM optional. E03A uses a finite synthetic relation mapping and separate neural/replay models plus exact external/hybrid lookup. E03B exposes a single hidden-resource location through controlled sensor/message conditions. Protocols and policies are labeled predefined. These designs test execution and information boundaries; they do not presume emergent behavior.
+
+**Observed E03A runs.** On CPU, seeds 11, 23, and 37 each used four phases of eight facts and 80 updates per learner per phase. Final sequential neural accuracies were 0.875, 0.6875, and 0.8125; replay was 1.0 on each seed; exact external/hybrid lookup was 1.0 by construction; chance was 0.03125. Both neural groups used 320 updates per run. Interpretation: under this finite mapping and update budget, replay retained more exact task performance than training on only current-phase examples. This does not test unseen combinations or broad continual learning.
+
+**Observed E03B runs.** Seeds 11, 23, and 37 were run in all four conditions. Silent and random messages allowed one of four agents to collect; useful messages allowed all four; the oracle allowed all four. Random/useful conditions both sent three messages. Interpretation: in this fixed one-resource scenario, an authorized structured location message transfers enough information to enable additional agents to act successfully. The predefined task/policy does not demonstrate emergent behavior.
+
+**Validation.** The project suite passed 32 tests; `ruff check .` and `mypy` passed. Headless run records and manifests are under ignored `results/evidence/goal-03/`. The Tk viewer was implemented but no genuine screenshot was captured during these runs.
+
 ## 2026-12-26 — Goal 02 validation and evidence audit
 
 **Question and plan.** Test whether a small model trained from random weights improves held-out next-token prediction on a selected, project-authored corpus; factual competence was not assumed. The experiment uses a deterministic document split, an untrained-model comparison, a smoothed-unigram baseline, and separate knowledge probes. A small development profile and a hardware-measured research profile were recorded. No convergence or quality threshold was an acceptance condition.

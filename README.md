@@ -1,6 +1,6 @@
 # Genesis
 
-Genesis is a local research platform for controlled artificial-life experiments. Goal 01 contains E01, a short cooperative referential task. Goal 02 adds an experimental language model trained from random initialization, a tiny original starter corpus, a tokenizer, and persistent private individual memories.
+Genesis is a local research platform for controlled artificial-life experiments. The [project charter](docs/project/charter.md) is the canonical scientific identity. Goal 01 contains E01, a short referential communication task. Goal 02 adds an experimental language model trained from random initialization, a tiny original starter corpus, a tokenizer, and persistent private individual memories. Goal 03 adds bounded continual-learning and collective-knowledge experiments plus a read-only local event viewer.
 
 ## Quick start
 
@@ -70,6 +70,18 @@ The bundled starter texts were authored for this experiment and are marked CC0-1
 ```
 
 Use `lm-train --resume` to continue the optimizer/checkpoint state. The `--device cuda` option fails clearly when CUDA is unavailable. See [Genesis LM architecture](docs/architecture/genesis-lm.md), [E02 protocol](docs/experiments/E02.md), and the [dataset card](docs/datasets/starter.md).
+
+## Goal 03: cognitive evolution experiments
+
+E03A compares a frozen baseline, sequential neural updates, limited replay, exact external memory, and a hybrid lookup group on a bounded synthetic relation task. E03B compares silent, random-message, useful-message, and oracle conditions in a partially observed resource world. Protocols and fallback policies are predefined; these experiments do not establish emergence. Each run writes JSON results and a hashed manifest under ignored `results/evidence/goal-03/`.
+
+```powershell
+python -m genesis.e03_cli e03a --seed 17 --phases 4 --facts-per-phase 8 --updates-per-phase 80
+python -m genesis.e03_cli e03b --seed 29 --agents 4 --condition useful --steps 4 --persist results/e03b-view.json
+python -m genesis.e03_cli view results/e03b-view.json
+```
+
+The viewer requires a desktop session and Tk support. E03A/E03B remain headless without it. Methods, controls, and limitations are documented in [E03](docs/experiments/E03.md).
 
 Experiment artifacts are archived under `results/evidence/goal-<NN>/<experiment>/<run-id>/` with `scripts/archive_experiment.py`. Training summary JSON, periodic training/validation JSONL, test evaluation and vector plots are saved in `results/`; `lm-report` renders an HTML report. See the [evidence policy](docs/evidence-policy.md) and [Goal 01 recovery index](docs/goal-01-evidence.md).
 

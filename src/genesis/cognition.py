@@ -265,12 +265,29 @@ def train_lm(
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     start_step = 0
     prior_metadata: dict[str, Any] = {}
+    if checkpoint.exists() and not resume:
+        raise FileExistsError(
+            f"checkpoint already exists; choose a new run path or pass resume: {checkpoint}"
+        )
     if resume and checkpoint.exists():
         loaded_model, start_step, prior_metadata = load_lm_checkpoint(
             checkpoint, device, optimizer, restore_rng=True
         )
         if loaded_model.config != model.config:
             raise ValueError("checkpoint model configuration does not match the requested model")
+        expected = {
+            "seed": seed,
+            "batch_size": batch_size,
+            "learning_rate": learning_rate,
+            **(experiment_metadata or {}),
+        }
+        mismatches = [key for key, value in expected.items() if prior_metadata.get(key) != value]
+        if mismatches:
+            raise ValueError(
+                "checkpoint is incompatible with the requested continuation; "
+                f"mismatched metadata: {', '.join(sorted(mismatches))}. "
+                "Start a new experiment phase with a new checkpoint path."
+            )
         model.load_state_dict(loaded_model.state_dict())
     model.to(device)
     train = torch.tensor(train_ids, dtype=torch.long, device=device)

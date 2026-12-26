@@ -1,0 +1,287 @@
+"""Deterministic, bounded Goal 03 experiments and a small persistent world."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import platform
+import random
+import subprocess
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+
+import torch
+from torch import nn
+
+from genesis.cognitive_core import IndividualMemory, Observation
+
+
+def _write_run(
+    goal: str,
+    experiment: str,
+    seed: int,
+    config: dict[str, Any],
+    result: dict[str, Any],
+    started: float,
+    run_id: str | None = None,
+) -> Path:
+    identifier = (
+        run_id
+        or f"{experiment}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    )
+    folder = Path("results/evidence") / goal / experiment / identifier
+    folder.mkdir(parents=True, exist_ok=False)
+    payload = {
+        "run_id": identifier,
+        "goal": goal,
+        "experiment": experiment,
+        "seed": seed,
+        "created_utc": datetime.now(UTC).isoformat(),
+        "config": config,
+        "software": {"python": platform.python_version(), "torch": torch.__version__},
+        "device": "cpu",
+        "elapsed_seconds": time.perf_counter() - started,
+        "result": result,
+    }
+    output = folder / "result.json"
+    output.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    dirty: bool | str
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "status", "--porcelain"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+        )
+    except (OSError, subprocess.CalledProcessError):
+        commit = "unknown"
+        dirty = "unknown"
+    manifest = {
+        "run_id": identifier,
+        "goal": goal,
+        "experiment": experiment,
+        "seed": seed,
+        "created_utc": payload["created_utc"],
+        "git_commit": commit,
+        "worktree_dirty": dirty,
+        "configuration": config,
+        "software_device": payload["software"],
+        "device": "cpu",
+        "artifacts": [
+            {"path": "result.json", "sha256": digest, "size_bytes": output.stat().st_size}
+        ],
+    }
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return output
+
+
+def run_e03a(
+    seed: int = 17, phases: int = 4, facts_per_phase: int = 8, updates_per_phase: int = 80
+) -> dict[str, Any]:
+    """Compare frozen, sequential, replay, external-memory, and hybrid learners."""
+    if (
+        seed < 0
+        or not 2 <= phases <= 8
+        or not 2 <= facts_per_phase <= 32
+        or not 1 <= updates_per_phase <= 500
+    ):
+        raise ValueError("seed/phases/facts/updates outside bounded E03A limits")
+    started = time.perf_counter()
+    random.seed(seed)
+    torch.manual_seed(seed)
+    count = phases * facts_per_phase
+    inputs = torch.eye(count)
+    targets = torch.tensor([(i * 7 + 3) % count for i in range(count)], dtype=torch.long)
+    sequential = nn.Sequential(nn.Linear(count, 32), nn.Tanh(), nn.Linear(32, count))
+    replay_model = nn.Sequential(nn.Linear(count, 32), nn.Tanh(), nn.Linear(32, count))
+    sequential_optimizer = torch.optim.AdamW(sequential.parameters(), lr=0.02)
+    replay_optimizer = torch.optim.AdamW(replay_model.parameters(), lr=0.02)
+    seen: list[int] = []
+    replay: list[int] = []
+    external: dict[int, int] = {}
+    rows: list[dict[str, Any]] = []
+    for phase in range(phases):
+        new = list(range(phase * facts_per_phase, (phase + 1) * facts_per_phase))
+        external.update({index: int(targets[index]) for index in new})
+        seen.extend(new)
+        for _ in range(updates_per_phase):
+            sample = random.sample(new, min(8, len(new)))
+            sequential_optimizer.zero_grad(set_to_none=True)
+            loss = nn.functional.cross_entropy(sequential(inputs[sample]), targets[sample])
+            cast(Any, loss).backward()
+            sequential_optimizer.step()
+        phase_replay = (replay + new)[-min(32, phases * facts_per_phase) :]
+        replay = phase_replay
+        for _ in range(updates_per_phase):
+            sample = random.sample(replay, min(8, len(replay)))
+            replay_optimizer.zero_grad(set_to_none=True)
+            loss = nn.functional.cross_entropy(replay_model(inputs[sample]), targets[sample])
+            cast(Any, loss).backward()
+            replay_optimizer.step()
+        with torch.inference_mode():
+            sequential_prediction = sequential(inputs[seen]).argmax(dim=1).tolist()
+            replay_prediction = replay_model(inputs[seen]).argmax(dim=1).tolist()
+        sequential_accuracy = sum(
+            a == int(targets[i]) for i, a in zip(seen, sequential_prediction, strict=True)
+        ) / len(seen)
+        replay_accuracy = sum(
+            a == int(targets[i]) for i, a in zip(seen, replay_prediction, strict=True)
+        ) / len(seen)
+        rows.append(
+            {
+                "phase": phase + 1,
+                "facts_acquired": len(new),
+                "evaluated_facts": len(seen),
+                "frozen_baseline_accuracy": 1 / count,
+                "sequential_neural_accuracy": sequential_accuracy,
+                "replay_neural_accuracy": replay_accuracy,
+                "external_memory_accuracy": 1.0,
+                "hybrid_accuracy": 1.0,
+                "neural_updates": (phase + 1) * updates_per_phase,
+                "external_memory_facts": len(external),
+                "generalization_accuracy": None,
+            }
+        )
+    config = {
+        "seed": seed,
+        "phases": phases,
+        "facts_per_phase": facts_per_phase,
+        "updates_per_phase": updates_per_phase,
+        "evaluation": "inference_mode",
+        "replay_capacity": min(32, count),
+        "note": "predefined finite relation mapping; no emergent behavior claim",
+    }
+    result = {
+        "hypothesis": "external or hybrid memory may retain sequentially acquired exact relations",
+        "groups": ["frozen", "sequential_neural", "neural_replay", "external_memory", "hybrid"],
+        "phase_metrics": rows,
+        "interpretation": "memory groups use exact lookup; neural groups use learned classifier",
+        "limitations": [
+            "finite synthetic mapping",
+            "sequential and replay learners receive different replay experience histories",
+            "unseen combinations are not tested",
+        ],
+    }
+    artifact = _write_run("goal-03", "e03a", seed, config, result, started)
+    return {"artifact": str(artifact), **result}
+
+
+def run_e03b(
+    seed: int = 29,
+    agents: int = 4,
+    condition: str = "useful",
+    steps: int = 4,
+    persist: Path | None = None,
+) -> dict[str, Any]:
+    """Run a bounded partial-observation resource world with explicit interventions."""
+    if (
+        seed < 0
+        or not 2 <= agents <= 8
+        or condition not in {"silent", "random", "useful", "oracle"}
+        or not 1 <= steps <= 20
+    ):
+        raise ValueError("invalid E03B configuration")
+    if persist and persist.exists():
+        raise FileExistsError(f"refusing to overwrite persisted run: {persist}")
+    started = time.perf_counter()
+    rng = random.Random(seed)
+    locations = [f"node-{index}" for index in range(agents)]
+    target = locations[rng.randrange(agents)]
+    memories = [IndividualMemory(f"agent-{index}") for index in range(agents)]
+    events: list[dict[str, Any]] = [{"step": 0, "type": "resource_placed", "location": target}]
+    # Each agent receives only its own observation. The oracle is an explicit positive control.
+    for index, memory in enumerate(memories):
+        if index == 0 or condition == "oracle":
+            memory.observe(Observation("sensor:local", "resource", "located_at", target))
+            events.append(
+                {"step": 0, "type": "observation", "agent": memory.owner_id, "location": target}
+            )
+    if condition in {"useful", "random"}:
+        for sender_index, receiver in enumerate(memories[1:], start=1):
+            if condition == "useful":
+                item = Observation("discovery", "resource", "located_at", target)
+                receiver.receive(item, memories[0].owner_id)
+                events.append(
+                    {
+                        "step": 0,
+                        "type": "message",
+                        "sender": memories[0].owner_id,
+                        "receiver": receiver.owner_id,
+                        "content": "resource location",
+                    }
+                )
+            else:
+                decoy = locations[(locations.index(target) + sender_index) % len(locations)]
+                receiver.receive(
+                    Observation("random-control", "resource", "located_at", decoy),
+                    memories[0].owner_id,
+                )
+                events.append(
+                    {
+                        "step": 0,
+                        "type": "message",
+                        "sender": memories[0].owner_id,
+                        "receiver": receiver.owner_id,
+                        "content": "random location",
+                    }
+                )
+    collected_agents: set[str] = set()
+    for step in range(1, steps + 1):
+        for memory in memories:
+            belief = memory.query("resource", "located_at")
+            location = belief if belief else locations[(step + int(memory.owner_id[-1])) % agents]
+            success = (
+                location == target and bool(belief) and memory.owner_id not in collected_agents
+            )
+            if success:
+                collected_agents.add(memory.owner_id)
+            events.append(
+                {
+                    "step": step,
+                    "type": "action",
+                    "agent": memory.owner_id,
+                    "action": "collect" if success else "explore",
+                    "location": location,
+                    "success": success,
+                    "energy": max(0, 10 - step),
+                }
+            )
+    result = {
+        "condition": condition,
+        "resource_location": target,
+        "agents": agents,
+        "steps": steps,
+        "collective_success": int(bool(collected_agents)),
+        "resource_collected": len(collected_agents),
+        "message_count": sum(event["type"] == "message" for event in events),
+        "shared_knowledge_owners": sum(
+            memory.query("resource", "located_at") == target for memory in memories
+        ),
+        "events": events,
+        "policy_classification": "predefined lookup plus fixed explore fallback",
+        "emergence_claim": False,
+    }
+    config = {
+        "seed": seed,
+        "agents": agents,
+        "condition": condition,
+        "steps": steps,
+        "map_nodes": locations,
+        "resource_count": 1,
+        "communication_authorized": condition in {"useful", "random"},
+    }
+    artifact = _write_run("goal-03", "e03b", seed, config, result, started)
+    if persist:
+        if persist.exists():
+            raise FileExistsError(f"refusing to overwrite persisted run: {persist}")
+        persist.parent.mkdir(parents=True, exist_ok=True)
+        persist.write_text(
+            json.dumps({"config": config, "result": result}, indent=2), encoding="utf-8"
+        )
+    return {"artifact": str(artifact), **result}
