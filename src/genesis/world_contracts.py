@@ -14,6 +14,14 @@ class VisibleResource:
 
 
 @dataclass(frozen=True, slots=True)
+class KnownFact:
+    """One semantic memory item and whether its original observation is still valid."""
+
+    observation: Observation
+    active: bool
+
+
+@dataclass(frozen=True, slots=True)
 class WorldObservation:
     """One individual's authorized local sensor output at a discrete time."""
 
@@ -23,6 +31,10 @@ class WorldObservation:
     neighbors: tuple[str, str]
     energy: int
     visible_resources: tuple[VisibleResource, ...]
+    inventory: tuple[VisibleResource, ...] = ()
+    known_facts: tuple[KnownFact, ...] = ()
+    authorized_recipients: tuple[str, ...] = ()
+    energy_capacity: int = 20
 
 
 @dataclass(frozen=True, slots=True)

@@ -103,6 +103,26 @@ def test_simultaneous_collection_resolves_once_in_stable_agent_order() -> None:
     assert world.resource_state["resource-0"]["units"] == 0
 
 
+def test_collect_then_use_restores_bounded_energy_without_regeneration() -> None:
+    world = SharedWorld(
+        WorldConfig(
+            seed=14,
+            initial_energy=5,
+            energy_capacity=8,
+            resource_sites=(("resource-0", "node-1", 1),),
+            resource_energy_gain=4,
+        )
+    )
+    world.step({"agent-1": AgentAction("collect", "resource-0")})
+    assert world.agents["agent-1"].energy == 3
+    assert world.agents["agent-1"].inventory["resource-0"] == 1
+    assert world.resource_state["resource-0"]["units"] == 0
+    world.step({"agent-1": AgentAction("use", "resource-0")})
+    assert world.agents["agent-1"].energy == 7
+    assert world.agents["agent-1"].inventory["resource-0"] == 0
+    assert world.resource_state["resource-0"]["units"] == 0
+
+
 def test_authorized_communication_updates_only_the_receiver_memory() -> None:
     world = SharedWorld(WorldConfig(seed=7))
     fact = Observation("sensor:local", "resource-remote", "located_at", "node-3")

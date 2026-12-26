@@ -36,6 +36,8 @@ class TabularQPolicy:
     discount_factor: float
     exploration_rate: float
     collection_cost: int = 2
+    communication_cost: int = 1
+    communication_enabled: bool = True
     q_values: dict[str, float] = field(default_factory=dict)
     experiences: list[dict[str, Any]] = field(default_factory=list)
 
@@ -49,16 +51,60 @@ class TabularQPolicy:
 
     @staticmethod
     def state_key(observation: WorldObservation) -> str:
-        """Encode only local percepts; virtual map node names do not enter policy state."""
+        """Encode local sensors and owner-scoped, authorized semantic knowledge."""
         visible = ",".join(
             f"{item.resource_id}:{item.units}" for item in observation.visible_resources
         )
-        return f"resources={visible}|energy={min(observation.energy, 3)}"
+        inventory = ",".join(f"{item.resource_id}:{item.units}" for item in observation.inventory)
+        facts = []
+        for known in observation.known_facts:
+            if not known.active:
+                continue
+            item = known.observation
+            age = max(0, observation.step - item.observed_step)
+            age_bucket = 0 if age == 0 else 1 if age == 1 else 2 if age <= 3 else 3
+            facts.append(
+                f"{item.subject}:{item.relation}:{item.value}:"
+                f"{int(item.direct)}:{age_bucket}:{item.confidence:.2f}"
+            )
+        return (
+            f"resources={visible}|inventory={inventory}|knowledge={';'.join(sorted(facts))}|"
+            f"energy={min(observation.energy, 3)}|"
+            f"recipients={len(observation.authorized_recipients)}"
+        )
 
-    def available_actions(self, observation: WorldObservation) -> tuple[str, ...]:
-        actions = ["move-left", "move-right", "wait"]
-        if observation.visible_resources and observation.energy >= self.collection_cost:
-            actions.append("collect")
+    @staticmethod
+    def action_key(action: AgentAction) -> str:
+        fact = action.observation
+        fact_key = f"{fact.subject}:{fact.relation}:{fact.value}" if fact is not None else ""
+        return f"{action.kind}|{action.target or ''}|{fact_key}"
+
+    def available_actions(self, observation: WorldObservation) -> tuple[AgentAction, ...]:
+        actions = [AgentAction("move-left"), AgentAction("move-right"), AgentAction("wait")]
+        if observation.energy >= self.collection_cost:
+            actions.extend(
+                AgentAction("collect", item.resource_id)
+                for item in observation.visible_resources
+                if item.units > 0
+            )
+        if observation.energy < observation.energy_capacity:
+            actions.extend(
+                AgentAction("use", item.resource_id)
+                for item in observation.inventory
+                if item.units > 0
+            )
+        active_facts = [item.observation for item in observation.known_facts if item.active]
+        actions.extend(
+            AgentAction("navigate", item.value, item)
+            for item in active_facts
+            if item.relation == "located_at" and item.value != observation.node
+        )
+        if self.communication_enabled and observation.energy >= self.communication_cost:
+            actions.extend(
+                AgentAction("communicate", receiver_id, item)
+                for receiver_id in observation.authorized_recipients
+                for item in active_facts
+            )
         return tuple(actions)
 
     def act(self, observation: WorldObservation, rng: random.Random) -> AgentAction:
@@ -69,15 +115,14 @@ class TabularQPolicy:
         if rng.random() < self.exploration_rate:
             selected = rng.choice(available)
         else:
-            values = [self.q_values.get(f"{state}|{action}", 0.0) for action in available]
+            values = [
+                self.q_values.get(f"{state}|{self.action_key(action)}", 0.0) for action in available
+            ]
             best = max(values)
             selected = rng.choice(
                 [action for action, value in zip(available, values, strict=True) if value == best]
             )
-        target = (
-            observation.visible_resources[0].resource_id if observation.visible_resources else None
-        )
-        return AgentAction(selected, target)
+        return selected
 
     def learn(
         self,
@@ -88,13 +133,17 @@ class TabularQPolicy:
         step: int,
     ) -> None:
         current_key = self.state_key(observation)
-        action_key = f"{current_key}|{action.kind}"
+        action_key = f"{current_key}|{self.action_key(action)}"
         next_actions = (
-            self.available_actions(next_observation) if next_observation.energy > 0 else ("wait",)
+            self.available_actions(next_observation)
+            if next_observation.energy > 0
+            else (AgentAction("wait"),)
         )
         future = max(
             (
-                self.q_values.get(f"{self.state_key(next_observation)}|{item}", 0.0)
+                self.q_values.get(
+                    f"{self.state_key(next_observation)}|{self.action_key(item)}", 0.0
+                )
                 for item in next_actions
             ),
             default=0.0,
@@ -107,7 +156,7 @@ class TabularQPolicy:
             {
                 "step": step,
                 "observation_state": current_key,
-                "action": action.kind,
+                "action": self.action_key(action),
                 "reward": reward,
                 "next_state": self.state_key(next_observation),
             }
@@ -120,6 +169,8 @@ class TabularQPolicy:
             "discount_factor": self.discount_factor,
             "exploration_rate": self.exploration_rate,
             "collection_cost": self.collection_cost,
+            "communication_cost": self.communication_cost,
+            "communication_enabled": self.communication_enabled,
             "q_values": self.q_values,
             "experiences": self.experiences,
         }
@@ -136,6 +187,8 @@ class TabularQPolicy:
             float(document["discount_factor"]),
             float(document["exploration_rate"]),
             int(document.get("collection_cost", 2)),
+            int(document.get("communication_cost", 1)),
+            bool(document.get("communication_enabled", True)),
             q_values,
             list(document["experiences"]),
         )

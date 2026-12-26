@@ -1,5 +1,15 @@
 # Research log
 
+## 2026-12-26 — Goal 03 cognitive integration hardening
+
+**Scope and plan.** The active work follows the Goal 03 hardening objective. Prior E03 artifacts and the original standalone E03B remain historical evidence; current `e03b` routes through SharedWorld, with `e03b-legacy` retained as a reproducer. No Goal 04 work was started.
+
+**Implementation observations.** The policy boundary now carries an agent's local observations plus owner-scoped facts, provenance, receipt and observation steps, expiry, inventory, and authorized recipients. Delayed indirect evidence cannot supersede newer direct evidence. Tabular policies select communication actions; the environment checks recipients, payload bounds, and sender energy. Collection/use affect finite inventory and energy, and optional regeneration is an explicit setting. The replay interface reduces only revealed events and tracks resource exhaustion. E03A now uses unseen entity-relation pairs while retaining seen marginals, starts comparable neural models from the same initialization, bounds replay capacity, and dispatches hybrid lookup/fallback queries.
+
+**Validation observations.** Focused Goal 03 and SharedWorld tests passed after the integration changes. The full suite passed 52 tests. Ruff and MyPy initially found formatting/type issues; these were corrected and their clean result was recorded after the subsequent final validation. `pip check` reported no broken requirements. Independent ten-seed E03A and E03B runs and their aggregate evidence are being generated under ignored `results/evidence/goal-03/`; values will be reported only from those saved artifacts. The worktree was modified during generation, so run manifests record dirty status and source SHA-256 hashes; final release artifacts are to be generated against the completed commit where practical.
+
+**Evidence limitation.** No new screenshot has been exported to the evidence tree yet. The earlier genuine viewer screenshots are preserved in the conversation capture but were not exportable via the available interface. No dialogue or screenshot will be reconstructed.
+
 ## 2026-12-26 — Format-version-2 live UI persistence verification
 
 **Interface observation.** After policy/environment decoupling, launched the current SharedWorld live Tk interface with seed 41 and a five-step limit. The displayed graph, resource marker, agents, step feed, energy, selected profile, Q state-action count and experience count were present. Clicking “Advance one step” advanced the actual world by one step and showed the complete step event batch. Clicking “Save snapshot” produced a version-2 snapshot at step 1.

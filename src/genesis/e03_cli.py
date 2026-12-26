@@ -10,7 +10,7 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
-from genesis.experiments_goal03 import run_e03a, run_e03b
+from genesis.experiments_goal03 import run_e03a, run_e03b_legacy, run_e03b_world
 from genesis.shared_world import SharedWorld, WorldConfig
 
 
@@ -22,17 +22,34 @@ def main() -> None:
     e03a.add_argument("--phases", type=int, default=4)
     e03a.add_argument("--facts-per-phase", type=int, default=8)
     e03a.add_argument("--updates-per-phase", type=int, default=80)
+    e03a.add_argument("--replay-capacity", type=int, default=12)
     e03a.add_argument(
         "--rule", choices=("linear_shift", "scaled_shift", "xor_shift"), default="linear_shift"
     )
-    e03b = commands.add_parser("e03b", help="run collective-knowledge intervention")
+    e03b = commands.add_parser("e03b", help="run an integrated shared-world condition")
     e03b.add_argument("--seed", type=int, default=29)
-    e03b.add_argument("--agents", type=int, default=4)
     e03b.add_argument(
+        "--condition",
+        choices=(
+            "learned_silent",
+            "learned_autonomous",
+            "predefined_reference",
+            "content_truthful",
+            "content_randomized",
+            "oracle",
+        ),
+        default="learned_autonomous",
+    )
+    e03b.add_argument("--steps", type=int, default=24)
+    e03b.add_argument("--persist", type=Path)
+    legacy = commands.add_parser("e03b-legacy", help="reproduce the historical standalone E03B")
+    legacy.add_argument("--seed", type=int, default=29)
+    legacy.add_argument("--agents", type=int, default=4)
+    legacy.add_argument(
         "--condition", choices=("silent", "random", "useful", "oracle"), default="useful"
     )
-    e03b.add_argument("--steps", type=int, default=4)
-    e03b.add_argument("--persist", type=Path)
+    legacy.add_argument("--steps", type=int, default=4)
+    legacy.add_argument("--persist", type=Path)
     viewer = commands.add_parser("view", help="inspect a persisted E03B result")
     viewer.add_argument("result", type=Path)
     world = commands.add_parser("world", help="start and save a shared-world simulation")
@@ -52,10 +69,17 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "e03a":
         result = run_e03a(
-            args.seed, args.phases, args.facts_per_phase, args.updates_per_phase, args.rule
+            args.seed,
+            args.phases,
+            args.facts_per_phase,
+            args.updates_per_phase,
+            args.rule,
+            args.replay_capacity,
         )
     elif args.command == "e03b":
-        result = run_e03b(args.seed, args.agents, args.condition, args.steps, args.persist)
+        result = run_e03b_world(args.seed, args.condition, args.steps)
+    elif args.command == "e03b-legacy":
+        result = run_e03b_legacy(args.seed, args.agents, args.condition, args.steps, args.persist)
     elif args.command == "world":
         world_state = SharedWorld(
             WorldConfig(seed=args.seed, agent_ids=tuple(f"agent-{i}" for i in range(args.agents)))
@@ -164,26 +188,21 @@ def _view_document(
 
     def render() -> None:
         canvas.delete("all")
-        initial_agent_nodes = result.get("initial_agent_nodes", {})
-        agent_locations = {
-            agent_id: initial_agent_nodes.get(agent_id, f"node-{index}")
-            for index, agent_id in enumerate(agent_ids)
-        }
         config = result.get("config", {})
-        agent_energy = {agent_id: int(config.get("initial_energy", 10)) for agent_id in agent_ids}
-        visible_memories: dict[str, list[dict[str, Any]]] = {agent_id: [] for agent_id in agent_ids}
-        active_resource_location = str(
-            result.get("initial_resource_location", result["resource_location"])
+        state = _reduce_world_events(
+            events,
+            cursor["value"],
+            config,
+            result.get("initial_agent_nodes", {}),
+            result.get("initial_resource_location", result.get("resource_location", "node-0")),
+            int(result.get("resource_capacity_total", 0)),
         )
+        agent_locations = state["agent_locations"]
+        agent_energy = state["agent_energy"]
+        visible_memories: dict[str, list[dict[str, Any]]] = {agent_id: [] for agent_id in agent_ids}
         visible = events[: cursor["value"]]
         for event in visible:
-            if event["type"] == "environment_changed":
-                active_resource_location = str(event.get("location", event.get("node")))
-            elif event["type"] == "action":
-                agent_locations[event["agent"]] = str(event.get("location", event.get("node")))
-                if "energy" in event:
-                    agent_energy[event["agent"]] = int(event["energy"])
-            elif event["type"] == "observation":
+            if event["type"] == "observation":
                 payload = event.get("payload") or {
                     "subject": event.get("resource"),
                     "relation": "located_at",
@@ -191,13 +210,11 @@ def _view_document(
                 }
                 visible_memories[event["agent"]].append(payload)
             elif event["type"] in {"message", "message_received"}:
-                if event["sender"]:
-                    agent_energy[event["sender"]] -= int(event.get("virtual_cost", 0))
                 visible_memories[event["receiver"]].append(event["payload"])
             elif event["type"] == "message_sent":
-                agent_energy[event["sender"]] = int(
-                    event.get("energy", agent_energy[event["sender"]])
-                )
+                pass
+        active_resource_location = state["resource_location"]
+        resource_units = state["resource_units"]
         node_ids = list(config.get("nodes", [f"node-{i}" for i in range(max(2, len(agent_ids)))]))
         canvas_width = max(600, canvas.winfo_width())
         center_x = canvas_width / 2
@@ -219,7 +236,7 @@ def _view_document(
                 x - 28, y - 28, x + 28, y + 28, outline="#8191a8", fill="#1d293a", width=2
             )
             canvas.create_text(x, y, text=f"N{i}", fill="white", font=("Segoe UI", 11, "bold"))
-            if node == active_resource_location:
+            if node == active_resource_location and resource_units > 0:
                 canvas.create_oval(
                     x + 17, y - 29, x + 29, y - 17, outline="#73e0ad", fill="#73e0ad"
                 )
@@ -239,7 +256,11 @@ def _view_document(
                     font=("Segoe UI", 8, "bold"),
                 )
         canvas.create_text(
-            22, 24, anchor="w", text=f"Resource · {active_resource_location}", fill="#73e0ad"
+            22,
+            24,
+            anchor="w",
+            text=f"Resource · {active_resource_location} · {resource_units} units",
+            fill="#73e0ad",
         )
         feed.delete(0, tk.END)
         for item in visible[-80:]:
@@ -283,7 +304,7 @@ def _view_document(
             text=(
                 f"Step {cursor['step']} · {cursor['value']} events · "
                 f"{messages_so_far} messages · "
-                f"collected {collected_so_far}/{resource_capacity}"
+                f"resource {resource_units}/{resource_capacity} · collected {collected_so_far}"
             )
         )
 
@@ -359,7 +380,7 @@ def _view_document(
 
 def _normalize_world_document(document: dict[str, Any]) -> dict[str, Any]:
     """Adapt a checkpoint to the common replay-view fields without exposing future events."""
-    if document.get("format_version") != 2 or "resource_state" not in document:
+    if document.get("format_version") not in {2, 3} or "resource_state" not in document:
         return document
     config = document["config"]
     return {
@@ -379,6 +400,42 @@ def _normalize_world_document(document: dict[str, Any]) -> dict[str, Any]:
         "initial_resource_location": config["resource_sites"][0][1],
         "resource_location": next(iter(document["resource_state"].values()))["node"],
         "resource_capacity_total": sum(site[2] for site in config["resource_sites"]),
+    }
+
+
+def _reduce_world_events(
+    events: list[dict[str, Any]],
+    count: int,
+    config: dict[str, Any],
+    initial_agent_nodes: dict[str, str],
+    initial_resource_location: str,
+    resource_capacity: int,
+) -> dict[str, Any]:
+    """Purely reduce an event prefix into the world state visible at that time."""
+    agent_ids = list(config.get("agent_ids", initial_agent_nodes))
+    locations = {
+        agent: initial_agent_nodes.get(agent, f"node-{i}") for i, agent in enumerate(agent_ids)
+    }
+    energy = {agent: int(config.get("initial_energy", 10)) for agent in agent_ids}
+    resource_location = initial_resource_location
+    units = resource_capacity
+    for event in events[:count]:
+        if event.get("type") == "environment_changed":
+            resource_location = str(event.get("location", event.get("node", resource_location)))
+            units = int(event.get("units", event.get("resource_units", units)))
+        elif event.get("type") == "action":
+            agent = event.get("agent")
+            if agent in locations:
+                locations[agent] = str(event.get("location", event.get("node", locations[agent])))
+                if "energy" in event:
+                    energy[agent] = max(0, int(event["energy"]))
+        elif event.get("type") == "resource_collected":
+            units = max(0, int(event.get("remaining", units)))
+    return {
+        "agent_locations": locations,
+        "agent_energy": energy,
+        "resource_location": resource_location,
+        "resource_units": units,
     }
 
 

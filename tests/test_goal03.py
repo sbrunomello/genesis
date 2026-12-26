@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
+from genesis.cli import _validate_checkpoint_tokenizer
 from genesis.cognitive_core import IndividualMemory, Observation
-from genesis.experiments_goal03 import run_e03a, run_e03b
+from genesis.e03_cli import _reduce_world_events
+from genesis.experiments_goal03 import run_e03a, run_e03b, run_e03b_world
+from genesis.shared_world import SharedWorld, WorldConfig
+from genesis.tokenizer import ByteBPE
 
 
 def test_structured_memory_is_owner_scoped_and_validates_sources() -> None:
@@ -15,6 +21,120 @@ def test_structured_memory_is_owner_scoped_and_validates_sources() -> None:
     assert bob.query("stone", "color") is None
     with pytest.raises(ValueError):
         Observation("", "stone", "color", "blue")
+
+
+def test_direct_newer_knowledge_survives_late_stale_message_and_keeps_history() -> None:
+    receiver = IndividualMemory("receiver")
+    receiver.observe(
+        Observation(
+            "sensor:local",
+            "resource",
+            "located_at",
+            "node-b",
+            observed_step=5,
+            received_step=5,
+            observer_id="receiver",
+            direct=True,
+            provenance=("receiver",),
+            valid_until_step=10,
+        )
+    )
+    receiver.receive(
+        Observation(
+            "sensor:local",
+            "resource",
+            "located_at",
+            "node-a",
+            observed_step=3,
+            observer_id="sender",
+            direct=True,
+            provenance=("sender",),
+            valid_until_step=8,
+        ),
+        "sender",
+        received_step=7,
+    )
+
+    assert receiver.query("resource", "located_at", at_step=7) == "node-b"
+    assert receiver.query("resource", "located_at", at_step=11) is None
+    assert receiver.query("resource", "located_at", at_step=11, include_stale=True) == "node-b"
+    assert len(receiver.episodes) == 2
+    assert receiver.contradictions[("resource", "located_at")][0].value == "node-a"
+
+
+def test_memory_round_trip_preserves_provenance_and_conflicting_evidence() -> None:
+    memory = IndividualMemory("receiver")
+    memory.observe(Observation("sensor", "r", "located_at", "node-a", observed_step=2))
+    memory.receive(Observation("sensor", "r", "located_at", "node-b", observed_step=1), "sender", 4)
+
+    restored = IndividualMemory.from_document(memory.to_document())
+    assert restored.owner_id == "receiver"
+    assert restored.query("r", "located_at") == "node-a"
+    assert restored.episodes[1].received_step == 4
+    assert restored.episodes[1].source_agent == "sender"
+    assert restored.contradictions[("r", "located_at")][0].value == "node-b"
+
+
+def test_event_reducer_hides_future_resource_exhaustion_and_position() -> None:
+    config = {"agent_ids": ["a"], "initial_energy": 8}
+    events = [
+        {"step": 1, "type": "action", "agent": "a", "node": "node-1", "energy": 6},
+        {"step": 2, "type": "resource_collected", "remaining": 0},
+    ]
+    before = _reduce_world_events(events, 1, config, {"a": "node-0"}, "node-1", 1)
+    after = _reduce_world_events(events, 2, config, {"a": "node-0"}, "node-1", 1)
+    assert before["agent_locations"]["a"] == "node-1"
+    assert before["resource_units"] == 1
+    assert after["resource_units"] == 0
+
+
+def test_integrated_e03b_uses_shared_world_and_fixed_scenario(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = run_e03b_world(23, "content_truthful", steps=9)
+    assert result["scenario"]["relocation_target"] == "node-4"
+    assert result["scenario"]["scenario_seed"] == 23
+    assert result["metrics"]["message_count"] >= 0
+    assert min(result["metrics"]["energy_remaining"].values()) >= 0
+    assert (tmp_path / result["artifact"]).exists()
+
+
+def test_content_intervention_pairs_keep_message_delivery_schedule(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    truthful = run_e03b_world(103, "content_truthful", steps=24, persist=False)
+    randomized = run_e03b_world(103, "content_randomized", steps=24, persist=False)
+
+    def deliveries(result):
+        return [
+            (item["step"], item["sender"], item["receiver"])
+            for item in result["events"]
+            if item["type"] == "message_sent"
+        ]
+
+    assert deliveries(truthful) == deliveries(randomized)
+
+
+def test_checkpoint_tokenizer_validation_rejects_same_size_different_merges(tmp_path) -> None:
+    first = ByteBPE([(97, 98)])
+    second = ByteBPE([(98, 99)])
+    path = tmp_path / "tokenizer.json"
+    first.save(path)
+    expected = hashlib.sha256(path.read_bytes()).hexdigest()
+    second.save(path)
+    assert first.vocab_size == second.vocab_size
+    with pytest.raises(ValueError, match="SHA-256"):
+        _validate_checkpoint_tokenizer(path, second, {"tokenizer_sha256": expected})
+
+
+def test_world_policy_input_is_local_and_snapshot_keeps_memory_provenance() -> None:
+    world = SharedWorld(WorldConfig(seed=32))
+    world.agents["agent-0"].memory.observe(
+        Observation("sensor", "r", "located_at", "node-3", observer_id="agent-0")
+    )
+    observation = world.sensor_view("agent-0")
+    assert any(item.observation.subject == "r" for item in observation.known_facts)
+    assert not hasattr(observation, "resource_state")
+    restored = SharedWorld.from_document(world.to_document())
+    assert restored.agents["agent-0"].memory.semantic[("r", "located_at")].observer_id == "agent-0"
 
 
 def test_e03a_is_bounded_and_records_distinct_control_groups(tmp_path, monkeypatch) -> None:

@@ -65,6 +65,24 @@ def _configure_logging() -> logging.Logger:
     return logger
 
 
+def _validate_checkpoint_tokenizer(
+    tokenizer_path: Path, tokenizer: ByteBPE, metadata: dict[str, Any]
+) -> None:
+    """Require exact checkpoint tokenizer identity; vocabulary size alone is ambiguous."""
+    expected_file_hash = metadata.get("tokenizer_sha256")
+    expected_fingerprint = metadata.get("tokenizer_fingerprint")
+    if expected_file_hash is None and expected_fingerprint is None:
+        raise ValueError(
+            "checkpoint lacks tokenizer identity metadata; exact compatibility cannot be verified"
+        )
+    if expected_file_hash is not None:
+        actual = hashlib.sha256(tokenizer_path.read_bytes()).hexdigest()
+        if actual != expected_file_hash:
+            raise ValueError("tokenizer file SHA-256 does not match checkpoint metadata")
+    if expected_fingerprint is not None and tokenizer.fingerprint != expected_fingerprint:
+        raise ValueError("tokenizer content fingerprint does not match checkpoint metadata")
+
+
 def _write_e02_loss_plot(record: dict[str, object], output: Path) -> None:
     """Write a scalable, dependency-free plot of the held-out loss comparison."""
     labels = ("Random", "Trained", "Train unigram")
@@ -449,7 +467,8 @@ def main() -> None:
         return
     if args.command == "lm-generate":
         tokenizer = ByteBPE.load(args.tokenizer)
-        model, _, _ = load_lm_checkpoint(args.checkpoint, torch.device("cpu"))
+        model, _, metadata = load_lm_checkpoint(args.checkpoint, torch.device("cpu"))
+        _validate_checkpoint_tokenizer(args.tokenizer, tokenizer, metadata)
         if tokenizer.vocab_size != model.config.vocab_size:
             raise ValueError("tokenizer vocabulary does not match model checkpoint")
         prompt = torch.tensor([tokenizer.encode(args.prompt)], dtype=torch.long)
@@ -474,6 +493,7 @@ def main() -> None:
             device=device,
         )
         trained, _, metadata = load_lm_checkpoint(args.checkpoint, device)
+        _validate_checkpoint_tokenizer(args.tokenizer, tokenizer, metadata)
         if tokenizer.vocab_size != trained.config.vocab_size:
             raise ValueError("tokenizer vocabulary does not match model checkpoint")
         seed_everything(int(metadata["seed"]))
@@ -609,6 +629,14 @@ def main() -> None:
             "platform": metadata.get("platform"),
             "model_config": metadata.get("model_config"),
             "dataset_sha256": metadata.get("dataset_sha256"),
+            "evaluation_dataset_sha256": hashlib.sha256(
+                (args.dataset / "manifest.json").read_bytes()
+            ).hexdigest(),
+            "evaluation_dataset_id": json.loads(
+                (args.dataset / "manifest.json").read_text(encoding="utf-8")
+            ).get("dataset_id"),
+            "evaluation_dataset_matches_training": metadata.get("dataset_sha256")
+            == hashlib.sha256((args.dataset / "manifest.json").read_bytes()).hexdigest(),
             "tokenizer_sha256": metadata.get("tokenizer_sha256"),
             "training_seconds": metadata.get("training_seconds"),
             "training_loss": metadata.get("training_loss"),
@@ -714,8 +742,9 @@ def main() -> None:
         return
     if args.command == "chat":
         store = IndividualStore(args.database)
-        model, _, _ = load_lm_checkpoint(args.checkpoint, torch.device("cpu"))
+        model, _, metadata = load_lm_checkpoint(args.checkpoint, torch.device("cpu"))
         tokenizer = ByteBPE.load(args.tokenizer)
+        _validate_checkpoint_tokenizer(args.tokenizer, tokenizer, metadata)
         if tokenizer.vocab_size != model.config.vocab_size:
             raise ValueError("tokenizer vocabulary does not match model checkpoint")
         print("Genesis experimental session. Enter /exit to stop.")
@@ -737,6 +766,7 @@ def main() -> None:
             raise ValueError("E02-Memory database must be empty; choose a new --database path")
         model, _, metadata = load_lm_checkpoint(args.checkpoint, torch.device("cpu"))
         tokenizer = ByteBPE.load(args.tokenizer)
+        _validate_checkpoint_tokenizer(args.tokenizer, tokenizer, metadata)
         if tokenizer.vocab_size != model.config.vocab_size:
             raise ValueError("tokenizer vocabulary does not match model checkpoint")
         individuals = [
