@@ -37,6 +37,9 @@ class KnowledgeProbe:
     source_url: str | None = None
     obtained_utc: str = "project-authored"
     redistribution: str = "original project content; redistributable under CC0-1.0"
+    training_exposure: str = "not_assessed"
+    exposure_document_ids: tuple[str, ...] = ()
+    exposure_notes: str = ""
 
 
 STARTER_DOCUMENTS = (
@@ -151,6 +154,9 @@ STARTER_KNOWLEDGE_PROBES = (
         "What reflects sunlight? Answer:",
         "Which celestial body reflects light from the Sun? Answer:",
         "moon",
+        training_exposure="present_in_training",
+        exposure_document_ids=("dialogue-02",),
+        exposure_notes="dialogue-02 states that the Moon reflects sunlight.",
     ),
     KnowledgeProbe(
         "cup-capacity",
@@ -159,6 +165,10 @@ STARTER_KNOWLEDGE_PROBES = (
         "What can a cup hold? Answer:",
         "Which kind of material can fit inside a cup? Answer:",
         "liquid",
+        training_exposure="not_found_in_training",
+        exposure_notes=(
+            "The cup-holds-liquid relation was not found in the linguistic training split."
+        ),
     ),
     KnowledgeProbe(
         "water-vapor-cooling",
@@ -167,6 +177,10 @@ STARTER_KNOWLEDGE_PROBES = (
         "What happens to water vapor when cooled? Answer:",
         "When cooled, what does water vapor become? Answer:",
         "condensation",
+        training_exposure="not_found_in_training",
+        exposure_notes=(
+            "The water-vapor-condensation relation was not found in the linguistic training split."
+        ),
     ),
 )
 
@@ -270,8 +284,10 @@ def load_knowledge_probes_jsonl(path: Path) -> list[KnowledgeProbe]:
         "version",
         "obtained_utc",
         "redistribution",
+        "training_exposure",
+        "exposure_notes",
     }
-    allowed = required | {"source_url"}
+    allowed = required | {"source_url", "exposure_document_ids"}
     probes: list[KnowledgeProbe] = []
     seen_ids: set[str] = set()
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -294,6 +310,26 @@ def load_knowledge_probes_jsonl(path: Path) -> list[KnowledgeProbe]:
         source_url = payload.get("source_url")
         if source_url is not None and not isinstance(source_url, str):
             raise ValueError(f"source_url must be a string or null on line {line_number}")
+        training_exposure = payload["training_exposure"]
+        exposure_document_ids = payload.get("exposure_document_ids", [])
+        if training_exposure not in {
+            "present_in_training",
+            "not_found_in_training",
+            "not_assessed",
+        }:
+            raise ValueError(f"unsupported training exposure on line {line_number}")
+        if not isinstance(exposure_document_ids, list) or any(
+            not isinstance(item, str) or not item for item in exposure_document_ids
+        ):
+            raise ValueError(f"exposure_document_ids must be a string list on line {line_number}")
+        if training_exposure == "present_in_training" and not exposure_document_ids:
+            raise ValueError(
+                f"present training exposure requires evidence IDs on line {line_number}"
+            )
+        if training_exposure != "present_in_training" and exposure_document_ids:
+            raise ValueError(
+                f"only present training exposure may name evidence IDs on line {line_number}"
+            )
         probe_id = payload["probe_id"]
         if probe_id in seen_ids:
             raise ValueError(f"duplicate knowledge probe ID on line {line_number}: {probe_id}")
@@ -312,6 +348,9 @@ def load_knowledge_probes_jsonl(path: Path) -> list[KnowledgeProbe]:
                 source_url,
                 payload["obtained_utc"],
                 payload["redistribution"],
+                training_exposure,
+                tuple(exposure_document_ids),
+                payload["exposure_notes"],
             )
         )
     if not probes:
@@ -369,6 +408,21 @@ def write_dataset(
         raise ValueError(
             "every experimental knowledge probe must reference a held-out test document"
         )
+    train_ids = {item.document_id for item in splits["train"]}
+    if any(not set(probe.exposure_document_ids).issubset(train_ids) for probe in knowledge_probes):
+        raise ValueError("knowledge exposure evidence must reference documents in the train split")
+    if any(
+        probe.training_exposure
+        not in {"present_in_training", "not_found_in_training", "not_assessed"}
+        or not probe.exposure_notes.strip()
+        for probe in knowledge_probes
+    ):
+        raise ValueError("every knowledge probe requires a valid exposure status and note")
+    if any(
+        (probe.training_exposure == "present_in_training") != bool(probe.exposure_document_ids)
+        for probe in knowledge_probes
+    ):
+        raise ValueError("only present training exposure may name evidence document IDs")
     directory.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, object] = {
         "manifest_version": 2,
@@ -411,6 +465,9 @@ def write_dataset(
                                 "source_url": probe.source_url,
                                 "obtained_utc": probe.obtained_utc,
                                 "redistribution": probe.redistribution,
+                                "training_exposure": probe.training_exposure,
+                                "exposure_document_ids": list(probe.exposure_document_ids),
+                                "exposure_notes": probe.exposure_notes,
                             },
                             ensure_ascii=False,
                         )
@@ -462,6 +519,9 @@ def write_dataset(
                     "source_url": probe.source_url,
                     "obtained_utc": probe.obtained_utc,
                     "redistribution": probe.redistribution,
+                    "training_exposure": probe.training_exposure,
+                    "exposure_document_ids": list(probe.exposure_document_ids),
+                    "exposure_notes": probe.exposure_notes,
                 },
                 ensure_ascii=False,
             )

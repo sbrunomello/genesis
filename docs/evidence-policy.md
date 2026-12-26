@@ -14,8 +14,8 @@ Keep policy, schemas, and concise indexes in Git. A run folder may contain raw d
 
 ```powershell
 python scripts/archive_experiment.py `
-  --goal 02 --experiment e02-lm --run-id e02-<unique-id> --seed 17 `
-  --config configs/e02-example.json `
+  --goal 02 --experiment e02-lm --run-id e02-lm-20261226T030000Z --seed 17 `
+  --artifact results/e02-training-result.json `
   --artifact results/e02-training.jsonl `
   --artifact results/e02-evaluation.json `
   --notes "Observed outcome and deviations from the hypothesis"

@@ -10,7 +10,7 @@ Decoder-only causal Transformer in PyTorch, initialized from random weights. Ini
 
 ## Training data and process
 
-Twenty short original English educational documents authored for Genesis and marked CC0-1.0. A deterministic document split produced 14 train, 3 validation and 3 test documents; tokenizer merges are trained on train only. Three separately stored CC0 experimental knowledge probes reference held-out source documents and are excluded from the language-model training cache. One development-profile run used seed 17, AdamW, 100 steps, batch size 8 and 51,200 processed tokens on CPU. No pretrained model weights or commercial model inference are used.
+Twenty short original English educational documents authored for Genesis and marked CC0-1.0. A deterministic document split produced 14 train, 3 validation and 3 test documents; tokenizer merges are trained on train only. Three separately stored CC0 experimental knowledge probes reference held-out source documents and are excluded from the language-model training cache. The Moon relation was also explicitly present in a training dialogue; the cup/liquid and water-vapor/condensation relations were not found in the training split. One development-profile run used seed 17, AdamW, 100 steps, batch size 8 and 51,200 processed tokens on CPU. No pretrained model weights or commercial model inference are used.
 
 ## Observed limits
 

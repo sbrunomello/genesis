@@ -188,6 +188,7 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--cache-dir", type=Path, default=Path("results/datasets/tokenized"))
     train.add_argument("--checkpoint", type=Path, default=Path("results/checkpoints/genesis-lm.pt"))
     train.add_argument("--log", type=Path, default=Path("results/e02-training.jsonl"))
+    train.add_argument("--result", type=Path, default=Path("results/e02-training-result.json"))
     train.add_argument("--steps", type=int, default=100)
     train.add_argument("--batch-size", type=int, default=8)
     train.add_argument("--seed", type=int, default=17)
@@ -413,18 +414,38 @@ def main() -> None:
                 "learning_rate": args.learning_rate,
             },
         )
-        print(
-            json.dumps(
-                {
-                    **result,
-                    "parameters": parameter_count(model),
-                    "device": args.device,
-                    "seed": args.seed,
-                    "checkpoint": str(args.checkpoint),
-                },
-                indent=2,
-            )
-        )
+        training_record = {
+            **result,
+            "parameters": parameter_count(model),
+            "device": args.device,
+            "gpu": torch.cuda.get_device_name(0) if args.device == "cuda" else None,
+            "cuda_version": torch.version.cuda if args.device == "cuda" else None,
+            "seed": args.seed,
+            "profile": args.profile,
+            "learning_rate": args.learning_rate,
+            "batch_size": args.batch_size,
+            "model_config": {
+                "vocab_size": lm_config.vocab_size,
+                "width": lm_config.width,
+                "heads": lm_config.heads,
+                "layers": lm_config.layers,
+                "context_length": lm_config.context_length,
+                "feedforward_width": lm_config.feedforward_width,
+                "dropout": lm_config.dropout,
+            },
+            "checkpoint": str(args.checkpoint),
+            "training_log": str(args.log),
+            "dataset_sha256": hashlib.sha256(
+                (args.dataset / "manifest.json").read_bytes()
+            ).hexdigest(),
+            "tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
+            "torch_version": str(torch.__version__),
+            "python_version": sys.version,
+            "platform": platform.platform(),
+        }
+        args.result.parent.mkdir(parents=True, exist_ok=True)
+        args.result.write_text(json.dumps(training_record, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({**training_record, "checkpoint": str(args.checkpoint)}, indent=2))
         return
     if args.command == "lm-generate":
         tokenizer = ByteBPE.load(args.tokenizer)
@@ -522,7 +543,7 @@ def main() -> None:
                 ("rephrased", case["rephrased_question"]),
             )
         ]
-        fact_results: list[dict[str, str | bool]] = []
+        fact_results: list[dict[str, object]] = []
         fact_generation_seconds: list[float] = []
         for probe_id, document_id, category, formulation, fact_question, expected in fact_probes:
             probe = torch.tensor([tokenizer.encode(fact_question)], dtype=torch.long, device=device)
@@ -539,6 +560,21 @@ def main() -> None:
                     "probe_id": probe_id,
                     "source_document_id": document_id,
                     "category": category,
+                    "training_exposure": next(
+                        case["training_exposure"]
+                        for case in knowledge_cases
+                        if case["probe_id"] == probe_id
+                    ),
+                    "exposure_document_ids": next(
+                        case.get("exposure_document_ids", [])
+                        for case in knowledge_cases
+                        if case["probe_id"] == probe_id
+                    ),
+                    "exposure_notes": next(
+                        case["exposure_notes"]
+                        for case in knowledge_cases
+                        if case["probe_id"] == probe_id
+                    ),
                     "formulation": formulation,
                     "question": fact_question,
                     "expected_term": expected,
@@ -546,9 +582,27 @@ def main() -> None:
                     "exact_term_present": expected in answer.casefold(),
                 }
             )
+        training_exposure_summary: dict[str, dict[str, float | int]] = {}
+        for exposure in ("present_in_training", "not_found_in_training", "not_assessed"):
+            for formulation in ("direct", "rephrased"):
+                matching = [
+                    item
+                    for item in fact_results
+                    if item["training_exposure"] == exposure and item["formulation"] == formulation
+                ]
+                if matching:
+                    training_exposure_summary[f"{exposure}_{formulation}"] = {
+                        "cases": len(matching),
+                        "exact_term_accuracy": sum(
+                            bool(item["exact_term_present"]) for item in matching
+                        )
+                        / len(matching),
+                    }
         record = {
             "seed": metadata["seed"],
             "device": str(device),
+            "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
+            "cuda_version": torch.version.cuda if device.type == "cuda" else None,
             "python_version": metadata.get("python_version"),
             "torch_version": metadata.get("torch_version"),
             "numpy_version": np.__version__,
@@ -557,6 +611,18 @@ def main() -> None:
             "dataset_sha256": metadata.get("dataset_sha256"),
             "tokenizer_sha256": metadata.get("tokenizer_sha256"),
             "training_seconds": metadata.get("training_seconds"),
+            "training_loss": metadata.get("training_loss"),
+            "tokens_per_second": (
+                int(metadata["tokens_processed"]) / float(metadata["training_seconds"])
+                if metadata.get("training_seconds")
+                else None
+            ),
+            "profile": metadata.get("profile"),
+            "learning_rate": metadata.get("learning_rate"),
+            "batch_size": metadata.get("batch_size"),
+            "latest_invocation_training_seconds": metadata.get(
+                "latest_invocation_training_seconds"
+            ),
             "process_peak_working_set_bytes": metadata.get("process_peak_working_set_bytes"),
             "process_working_set_bytes": metadata.get("process_working_set_bytes"),
             "cuda_peak_allocated_bytes": metadata.get("cuda_peak_allocated_bytes"),
@@ -578,6 +644,7 @@ def main() -> None:
             "random_output": tokenizer.decode(random_sample[0].tolist()),
             "trained_output": tokenizer.decode(trained_sample[0].tolist()),
             "heldout_fact_probes": fact_results,
+            "training_exposure_summary": training_exposure_summary,
             "heldout_fact_exact_term_accuracy": sum(
                 bool(item["exact_term_present"]) for item in fact_results
             )

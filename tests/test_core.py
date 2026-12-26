@@ -48,13 +48,18 @@ def test_e02_report_contains_measured_curve_probes_and_memory(tmp_path: Path) ->
     generate_lm_report(
         {
             "device": "cpu",
+            "gpu": None,
             "random_test_loss": 22.2,
             "trained_test_loss": 6.1,
             "unigram_test_loss": 4.5,
             "trained_output": "an observed bad output",
+            "training_exposure_summary": {"present_in_training_direct": {"cases": 1}},
             "heldout_fact_probes": [
                 {
                     "formulation": "rephrased",
+                    "training_exposure": "present_in_training",
+                    "exposure_document_ids": ["dialogue-02"],
+                    "exposure_notes": "Observed in the training split.",
                     "question": "Rephrased question?",
                     "expected_term": "answer",
                     "generated_answer": "observed string",
@@ -74,6 +79,7 @@ def test_e02_report_contains_measured_curve_probes_and_memory(tmp_path: Path) ->
     assert "Observed learning curve" in output
     assert "Rephrased question?" in output
     assert "observed bad output" in output
+    assert "dialogue-02" in output
     assert "Individuals after store reopen: 2" in output
 
 

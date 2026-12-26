@@ -71,7 +71,7 @@ The bundled starter texts were authored for this experiment and are marked CC0-1
 
 Use `lm-train --resume` to continue the optimizer/checkpoint state. The `--device cuda` option fails clearly when CUDA is unavailable. See [Genesis LM architecture](docs/architecture/genesis-lm.md), [E02 protocol](docs/experiments/E02.md), and the [dataset card](docs/datasets/starter.md).
 
-Experiment artifacts are archived under `results/evidence/goal-<NN>/<experiment>/<run-id>/` with `scripts/archive_experiment.py`. See the [evidence policy](docs/evidence-policy.md) and [Goal 01 recovery index](docs/goal-01-evidence.md). `lm-evaluate` also exports an SVG loss plot from measured values.
+Experiment artifacts are archived under `results/evidence/goal-<NN>/<experiment>/<run-id>/` with `scripts/archive_experiment.py`. Training summary JSON, periodic training/validation JSONL, test evaluation and vector plots are saved in `results/`; `lm-report` renders an HTML report. See the [evidence policy](docs/evidence-policy.md) and [Goal 01 recovery index](docs/goal-01-evidence.md).
 
 ## E01 model and task
 

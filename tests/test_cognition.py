@@ -33,6 +33,7 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
     cache = tmp_path / "cache"
     checkpoint = tmp_path / "genesis-lm.pt"
     training_log = tmp_path / "training.jsonl"
+    training_result = tmp_path / "training-metrics.json"
     evaluation_json = tmp_path / "evaluation.json"
     evaluation_plot = tmp_path / "evaluation.svg"
     report = tmp_path / "e02-report.html"
@@ -81,6 +82,8 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
             str(checkpoint),
             "--log",
             str(training_log),
+            "--result",
+            str(training_result),
             "--steps",
             "1",
             "--batch-size",
@@ -135,6 +138,12 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
         subprocess.run(command, check=True, capture_output=True, text=True) for command in commands
     ]
     assert checkpoint.exists()
+    summary = json.loads(training_result.read_text(encoding="utf-8"))
+    assert summary["tokens_processed"] == 128
+    assert summary["tokens_per_second"] > 0
+    assert summary["profile"] == "development"
+    assert summary["device"] == "cpu" and summary["gpu"] is None
+    assert summary["model_config"]["context_length"] == 64
     assert json.loads(results[0].stdout)["parameters"] == 5_265_152
     assert evaluation_json.exists() and evaluation_plot.exists() and report.exists()
     assert "E02 · Foundational Language and Knowledge Acquisition" in report.read_text(
@@ -149,6 +158,14 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
     assert len(knowledge_cases) == 3
     assert all(probe.source_document_id in heldout_ids for probe in knowledge_cases)
     assert all(probe.direct_question not in train_text for probe in knowledge_cases)
+    moon_probe = next(probe for probe in knowledge_cases if probe.probe_id == "moon-reflection")
+    assert moon_probe.training_exposure == "present_in_training"
+    assert moon_probe.exposure_document_ids == ("dialogue-02",)
+    assert all(
+        probe.training_exposure == "not_found_in_training"
+        for probe in knowledge_cases
+        if probe.probe_id != "moon-reflection"
+    )
 
 
 def test_bpe_round_trip_unicode_and_persistence(tmp_path) -> None:

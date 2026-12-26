@@ -210,6 +210,8 @@ def generate_lm_report(
     )
     scalar_metrics = (
         "device",
+        "gpu",
+        "cuda_version",
         "seed",
         "python_version",
         "torch_version",
@@ -221,6 +223,11 @@ def generate_lm_report(
         "knowledge_probe_ids",
         "tokens_processed",
         "training_seconds",
+        "training_loss",
+        "tokens_per_second",
+        "profile",
+        "learning_rate",
+        "batch_size",
         "process_peak_working_set_bytes",
         "cuda_peak_allocated_bytes",
         "evaluation_cuda_peak_allocated_bytes",
@@ -230,6 +237,7 @@ def generate_lm_report(
         "heldout_fact_exact_term_accuracy",
         "direct_fact_exact_term_accuracy",
         "rephrased_fact_exact_term_accuracy",
+        "training_exposure_summary",
         "mean_fact_probe_generation_latency_seconds",
         "model_config",
         "dataset_sha256",
@@ -250,6 +258,9 @@ def generate_lm_report(
             for key in (
                 "formulation",
                 "question",
+                "training_exposure",
+                "exposure_document_ids",
+                "exposure_notes",
                 "expected_term",
                 "generated_answer",
                 "exact_term_present",
@@ -309,8 +320,10 @@ def generate_lm_report(
         f"{loss_svg}<h2>Run and test metrics</h2><table>{metrics}</table>"
         f"<h2>Actual generated examples</h2><p>Random: <code>{random}</code></p>"
         f"<p>Trained: <code>{generated}</code></p>"
-        "<h2>Held-out factual probes</h2><table><thead><tr><th>Formulation</th><th>Question</th>"
-        "<th>Expected term</th><th>Generated answer</th><th>Exact match</th></tr></thead>"
+        "<h2>Held-out knowledge probes</h2><table><thead><tr><th>Formulation</th>"
+        "<th>Question</th><th>Training exposure review</th><th>Evidence documents</th>"
+        "<th>Exposure notes</th><th>Expected term</th><th>Generated answer</th>"
+        "<th>Exact match</th></tr></thead>"
         f"<tbody>{fact_rows}</tbody></table><h2>E02-Memory</h2>{memory_html}"
         "<p>See the versioned experiment protocol for corpus scope, controls, and limitations.</p>"
         "</html>",

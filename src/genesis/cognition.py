@@ -322,7 +322,11 @@ def train_lm(
                 {
                     "seed": seed,
                     "device": str(device),
+                    "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+                    "cuda_version": torch.version.cuda if device.type == "cuda" else None,
                     "steps_this_invocation": steps,
+                    "batch_size": batch_size,
+                    "learning_rate": learning_rate,
                     "total_steps": step,
                     "tokens_processed": int(prior_metadata.get("tokens_processed", 0))
                     + (step - start_step) * batch_size * context,
@@ -358,6 +362,10 @@ def train_lm(
         {
             "seed": seed,
             "device": str(device),
+            "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+            "cuda_version": torch.version.cuda if device.type == "cuda" else None,
+            "batch_size": batch_size,
+            "learning_rate": learning_rate,
             "torch_version": str(torch.__version__),
             "python_version": sys.version,
             "platform": platform.platform(),
@@ -366,6 +374,7 @@ def train_lm(
             "total_steps": start_step + steps,
             "tokens_processed": total_tokens_processed,
             "training_seconds": total_training_seconds,
+            "training_loss": result["training_loss"],
             "latest_invocation_training_seconds": elapsed,
             "process_peak_working_set_bytes": result["process_peak_working_set_bytes"],
             "process_working_set_bytes": result["process_working_set_bytes"],
