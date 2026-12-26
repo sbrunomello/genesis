@@ -32,8 +32,31 @@ def benchmark(steps: list[int], seed: int = 701) -> Path:
     run_id = f"world-scale-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     output = Path("results/evidence/goal-03/shared-world-scalability") / run_id
     output.mkdir(parents=True, exist_ok=False)
+    progress_path = output / "benchmark-progress.json"
     rows = []
     snapshot_paths = []
+
+    def save_progress(status: str) -> None:
+        progress = {
+            "run_id": run_id,
+            "goal": "03",
+            "experiment": "shared-world-scalability",
+            "status": status,
+            "seed": seed,
+            "created_utc": datetime.now(UTC).isoformat(),
+            "git_commit": commit,
+            "worktree_dirty": False,
+            "configuration": {"steps": steps, "seed": seed},
+            "software": {"python": platform.python_version(), "torch": str(torch.__version__)},
+            "device": "cpu",
+            "completed_horizons": [row["steps"] for row in rows],
+            "rows": rows,
+        }
+        temporary = progress_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(progress, indent=2, sort_keys=True), encoding="utf-8")
+        temporary.replace(progress_path)
+
+    save_progress("in_progress")
     for horizon in steps:
         config = WorldConfig(
             seed=seed,
@@ -98,9 +121,11 @@ def benchmark(steps: list[int], seed: int = 701) -> Path:
                 "snapshot_bytes": snapshot.stat().st_size,
             }
         )
+        save_progress("in_progress")
     result_path = output / "benchmark.json"
     result_path.write_text(json.dumps(rows, indent=2, sort_keys=True), encoding="utf-8")
-    artifacts = [result_path, *snapshot_paths]
+    save_progress("complete")
+    artifacts = [result_path, progress_path, *snapshot_paths]
     manifest = {
         "run_id": run_id,
         "goal": "03",

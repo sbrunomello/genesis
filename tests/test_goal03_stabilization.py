@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+from copy import deepcopy
 from dataclasses import replace
 
 import pytest
@@ -185,7 +186,7 @@ def test_navigation_rejects_false_claim_owned_only_by_another_agent() -> None:
         provenance=("agent-1",),
     )
     world.agents["agent-1"].memory.observe(false_claim)
-    before = world.to_document()
+    before = deepcopy(world.to_document())
 
     with pytest.raises(ValueError, match="owner-scoped"):
         world.step({"agent-0": AgentAction("navigate", "node-3", false_claim)})
@@ -240,14 +241,27 @@ def test_internal_round_failure_rolls_back_all_mutable_state(monkeypatch) -> Non
     )
     fact = Observation(
         "sensor:local",
-        "remote",
+        "shared-resource",
         "located_at",
         "node-3",
+        observer_id="agent-0",
+        direct=True,
+    )
+    world.agents["agent-0"].memory.observe(fact)
+    world.step(
+        {"agent-0": AgentAction("communicate", "agent-1", fact)},
+        controlled_communication=True,
+    )
+    receiver_fact = Observation(
+        "sensor:local",
+        "private-resource",
+        "located_at",
+        "node-2",
         observer_id="agent-1",
         direct=True,
     )
-    world.agents["agent-1"].memory.observe(fact)
-    before = world.to_document()
+    world.agents["agent-1"].memory.observe(receiver_fact)
+    before = deepcopy(world.to_document())
     original = world._intervene_on_payload
 
     def fail_after_rng_use(observation: Observation) -> Observation:
@@ -259,7 +273,7 @@ def test_internal_round_failure_rolls_back_all_mutable_state(monkeypatch) -> Non
         world.step(
             {
                 "agent-0": AgentAction("move-right"),
-                "agent-1": AgentAction("communicate", "agent-0", fact),
+                "agent-1": AgentAction("communicate", "agent-0", receiver_fact),
             },
             controlled_communication=True,
         )

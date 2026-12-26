@@ -299,6 +299,14 @@ class SharedWorld:
         agents: dict[str, dict[str, Any]] = {}
         for agent_id, agent in self.agents.items():
             memory = agent.memory
+            policy_state: tuple[str, Any] = (
+                (
+                    "tabular",
+                    (agent.policy.q_values.copy(), agent.policy.experiences.copy()),
+                )
+                if type(agent.policy) is TabularQPolicy
+                else ("copy", deepcopy(agent.policy))
+            )
             agents[agent_id] = {
                 "node": agent.node,
                 "energy": agent.energy,
@@ -308,7 +316,7 @@ class SharedWorld:
                 "contradictions": {
                     key: value.copy() for key, value in memory.contradictions.items()
                 },
-                "policy": deepcopy(agent.policy),
+                "policy": policy_state,
             }
         rngs = {
             "environment": self.environment_rng.getstate(),
@@ -369,7 +377,13 @@ class SharedWorld:
             agent.memory.episodes = saved["episodes"]
             agent.memory.semantic = saved["semantic"]
             agent.memory.contradictions = saved["contradictions"]
-            agent.policy = self._restore_policy(agent.policy, saved["policy"])
+            policy_kind, policy_state = saved["policy"]
+            if policy_kind == "tabular" and type(agent.policy) is TabularQPolicy:
+                agent.policy.q_values.clear()
+                agent.policy.q_values.update(policy_state[0])
+                agent.policy.experiences[:] = policy_state[1]
+            else:
+                agent.policy = self._restore_policy(agent.policy, policy_state)
         self._pending_messages = checkpoint["pending_messages"]
         self._pending_transitions = checkpoint["pending_transitions"]
         del self.events[checkpoint["events_length"] :]
