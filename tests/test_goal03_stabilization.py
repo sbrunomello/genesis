@@ -105,12 +105,16 @@ def test_expired_indirect_evidence_does_not_hide_valid_direct_evidence() -> None
         valid_until_step=20,
     )
     stale = Observation(
-        "sensor:local",
+        "message:received",
         "resource",
         "located_at",
         "node-3",
         observed_step=10,
-        direct=True,
+        received_step=11,
+        observer_id="receiver",
+        source_agent="sender",
+        direct=False,
+        provenance=("sender",),
         valid_until_step=10,
     )
     memory.observe(direct, at_step=5)
@@ -168,6 +172,27 @@ def test_navigation_provenance_comes_from_owner_memory() -> None:
     assert action["knowledge_provenance"] == ["agent-0"]
 
 
+def test_navigation_rejects_false_claim_owned_only_by_another_agent() -> None:
+    world = SharedWorld(WorldConfig(seed=21))
+    false_claim = Observation(
+        "message:received",
+        "remote",
+        "located_at",
+        "node-3",
+        observer_id="agent-1",
+        source_agent="agent-1",
+        direct=False,
+        provenance=("agent-1",),
+    )
+    world.agents["agent-1"].memory.observe(false_claim)
+    before = world.to_document()
+
+    with pytest.raises(ValueError, match="owner-scoped"):
+        world.step({"agent-0": AgentAction("navigate", "node-3", false_claim)})
+
+    assert world.to_document() == before
+
+
 def test_disabled_communication_is_rejected_and_controlled_mode_is_explicit() -> None:
     fact = Observation("sensor", "remote", "located_at", "node-3")
     disabled = SharedWorld(WorldConfig(seed=3, communication_mode="disabled"))
@@ -203,6 +228,66 @@ def test_invalid_later_action_leaves_round_state_and_rngs_unchanged() -> None:
         )
 
     assert world.to_document() == before
+
+
+def test_internal_round_failure_rolls_back_all_mutable_state(monkeypatch) -> None:
+    world = SharedWorld(
+        WorldConfig(
+            seed=22,
+            communication_mode="controlled",
+            message_content_intervention="randomized",
+        )
+    )
+    fact = Observation(
+        "sensor:local",
+        "remote",
+        "located_at",
+        "node-3",
+        observer_id="agent-1",
+        direct=True,
+    )
+    world.agents["agent-1"].memory.observe(fact)
+    before = world.to_document()
+    original = world._intervene_on_payload
+
+    def fail_after_rng_use(observation: Observation) -> Observation:
+        original(observation)
+        raise RuntimeError("injected infrastructure failure")
+
+    monkeypatch.setattr(world, "_intervene_on_payload", fail_after_rng_use)
+    with pytest.raises(RuntimeError, match="injected infrastructure failure"):
+        world.step(
+            {
+                "agent-0": AgentAction("move-right"),
+                "agent-1": AgentAction("communicate", "agent-0", fact),
+            },
+            controlled_communication=True,
+        )
+
+    assert world.to_document() == before
+
+
+def test_environmental_action_failure_is_recorded_and_round_commits() -> None:
+    world = SharedWorld(
+        WorldConfig(
+            seed=23,
+            initial_energy=1,
+            energy_capacity=5,
+            resource_energy_gain=4,
+            movement_cost=2,
+        )
+    )
+
+    events = world.step({"agent-0": AgentAction("move-right")})
+
+    action = next(
+        event
+        for event in events
+        if event.get("type") == "action" and event.get("agent") == "agent-0"
+    )
+    assert action["success"] is False
+    assert action["failure_reason"] == "insufficient_energy"
+    assert world.step_index == 1
 
 
 def test_terminal_transition_is_marked_and_does_not_remain_pending() -> None:

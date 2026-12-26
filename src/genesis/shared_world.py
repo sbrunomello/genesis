@@ -10,7 +10,8 @@ import random
 import subprocess
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -271,6 +272,117 @@ class SharedWorld:
         return sender_id != receiver_id
 
     def step(
+        self,
+        actions: dict[str, AgentAction] | None = None,
+        *,
+        controlled_communication: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Run a round transaction and restore all mutable state on infrastructure errors."""
+        if self.step_index >= self.config.max_steps:
+            raise RuntimeError("world reached configured max_steps")
+        event_bound = (
+            len(self.agents) * (len(self.resource_state) + 5) + 2 * len(self.resource_state) + 4
+        )
+        if len(self.events) + event_bound > self.config.max_event_records:
+            raise RuntimeError("configured world event retention limit would be exceeded")
+        if actions is not None:
+            self._validate_action_map(actions, controlled_communication, preflight=True)
+        checkpoint = self._capture_round_state()
+        try:
+            return self._step_once(actions, controlled_communication=controlled_communication)
+        except Exception:
+            self._restore_round_state(checkpoint)
+            raise
+
+    def _capture_round_state(self) -> dict[str, Any]:
+        """Capture bounded mutable state without copying the append-only event history."""
+        agents: dict[str, dict[str, Any]] = {}
+        for agent_id, agent in self.agents.items():
+            memory = agent.memory
+            agents[agent_id] = {
+                "node": agent.node,
+                "energy": agent.energy,
+                "inventory": agent.inventory.copy(),
+                "episodes": memory.episodes.copy(),
+                "semantic": memory.semantic.copy(),
+                "contradictions": {
+                    key: value.copy() for key, value in memory.contradictions.items()
+                },
+                "policy": deepcopy(agent.policy),
+            }
+        rngs = {
+            "environment": self.environment_rng.getstate(),
+            "intervention": self.intervention_rng.getstate(),
+            "communication": self.communication_rng.getstate(),
+            "conflict": self.conflict_rng.getstate(),
+            "legacy": self.rng.getstate(),
+            "policies": {agent_id: rng.getstate() for agent_id, rng in self.policy_rngs.items()},
+        }
+        return {
+            "step_index": self.step_index,
+            "resource_state": {key: value.copy() for key, value in self.resource_state.items()},
+            "agents": agents,
+            "pending_messages": deepcopy(self._pending_messages),
+            "pending_transitions": self._pending_transitions.copy(),
+            "events_length": len(self.events),
+            "rngs": rngs,
+        }
+
+    @staticmethod
+    def _restore_policy(policy: IndividualPolicy, saved: IndividualPolicy) -> IndividualPolicy:
+        """Restore a policy in place when possible, preserving references held by callers."""
+        if is_dataclass(policy):
+            try:
+                for item in fields(policy):
+                    setattr(policy, item.name, deepcopy(getattr(saved, item.name)))
+            except AttributeError:
+                return saved
+            return policy
+        if hasattr(policy, "__dict__") and hasattr(saved, "__dict__"):
+            vars(policy).clear()
+            vars(policy).update(deepcopy(vars(saved)))
+            return policy
+        slot_names = {
+            name
+            for owner in type(policy).__mro__
+            for name in (
+                owner.__dict__.get("__slots__", ())
+                if isinstance(owner.__dict__.get("__slots__", ()), tuple)
+                else (owner.__dict__.get("__slots__"),)
+            )
+            if isinstance(name, str) and name not in {"__dict__", "__weakref__"}
+        }
+        if slot_names:
+            for name in slot_names:
+                setattr(policy, name, deepcopy(getattr(saved, name)))
+            return policy
+        return saved
+
+    def _restore_round_state(self, checkpoint: dict[str, Any]) -> None:
+        self.step_index = checkpoint["step_index"]
+        self.resource_state = checkpoint["resource_state"]
+        for agent_id, saved in checkpoint["agents"].items():
+            agent = self.agents[agent_id]
+            agent.node = saved["node"]
+            agent.energy = saved["energy"]
+            agent.inventory = saved["inventory"]
+            agent.memory.episodes = saved["episodes"]
+            agent.memory.semantic = saved["semantic"]
+            agent.memory.contradictions = saved["contradictions"]
+            agent.policy = self._restore_policy(agent.policy, saved["policy"])
+        self._pending_messages = checkpoint["pending_messages"]
+        self._pending_transitions = checkpoint["pending_transitions"]
+        del self.events[checkpoint["events_length"] :]
+        rngs = checkpoint["rngs"]
+        self.environment_rng.setstate(rngs["environment"])
+        self.intervention_rng.setstate(rngs["intervention"])
+        self.communication_rng.setstate(rngs["communication"])
+        self.conflict_rng.setstate(rngs["conflict"])
+        self.rng.setstate(rngs["legacy"])
+        for agent_id, state in rngs["policies"].items():
+            self.policy_rngs[agent_id].setstate(state)
+
+    def _step_once(
         self,
         actions: dict[str, AgentAction] | None = None,
         *,
