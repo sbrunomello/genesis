@@ -8,12 +8,79 @@ import pytest
 import torch
 
 from genesis.checkpoint import load_checkpoint, save_checkpoint
+from genesis.cli import _write_e02_loss_plot
+from genesis.cognition import model_config_for_profile
 from genesis.config import ExperimentConfig, load_config
 from genesis.experiment import _mutual_information, resolve_device, run_seed, seed_everything
 from genesis.neural import Receiver, Sender
-from genesis.report import generate_report
+from genesis.report import generate_lm_report, generate_report
 from genesis.telemetry import persist, read_results
 from genesis.world import one_hot, sample_stimuli
+
+
+def test_e02_plot_is_vector_and_contains_measured_metric_values(tmp_path: Path) -> None:
+    plot = tmp_path / "loss.svg"
+    _write_e02_loss_plot(
+        {"random_test_loss": 22.2, "trained_test_loss": 6.1, "unigram_test_loss": 4.5},
+        plot,
+    )
+
+    svg = plot.read_text(encoding="utf-8")
+    assert '<svg xmlns="http://www.w3.org/2000/svg"' in svg
+    assert "22.200" in svg
+    assert "6.100" in svg
+    assert "4.500" in svg
+
+
+def test_model_profiles_are_configurable_and_validated() -> None:
+    smoke = model_config_for_profile(320, "smoke")
+    development = model_config_for_profile(320, "development", width=48, heads=4)
+    research = model_config_for_profile(320, "research")
+    assert (smoke.width, smoke.layers, smoke.context_length) == (16, 1, 32)
+    assert (development.width, development.heads, development.context_length) == (48, 4, 64)
+    assert research.width == 256 and research.layers == 6
+    with pytest.raises(ValueError, match="width divisible"):
+        model_config_for_profile(320, "development", width=31)
+
+
+def test_e02_report_contains_measured_curve_probes_and_memory(tmp_path: Path) -> None:
+    report = tmp_path / "e02.html"
+    generate_lm_report(
+        {
+            "device": "cpu",
+            "gpu": None,
+            "random_test_loss": 22.2,
+            "trained_test_loss": 6.1,
+            "unigram_test_loss": 4.5,
+            "trained_output": "an observed bad output",
+            "training_exposure_summary": {"present_in_training_direct": {"cases": 1}},
+            "heldout_fact_probes": [
+                {
+                    "formulation": "rephrased",
+                    "training_exposure": "present_in_training",
+                    "exposure_document_ids": ["dialogue-02"],
+                    "exposure_notes": "Observed in the training split.",
+                    "question": "Rephrased question?",
+                    "expected_term": "answer",
+                    "generated_answer": "observed string",
+                    "exact_term_present": False,
+                }
+            ],
+        },
+        [
+            {"step": 1, "training_loss": 10.0, "validation_loss": 11.0},
+            {"step": 2, "training_loss": 8.0, "validation_loss": 9.0},
+        ],
+        report,
+        {"individual_count_after_reopen": 2, "conditions": []},
+    )
+
+    output = report.read_text(encoding="utf-8")
+    assert "Observed learning curve" in output
+    assert "Rephrased question?" in output
+    assert "observed bad output" in output
+    assert "dialogue-02" in output
+    assert "Individuals after store reopen: 2" in output
 
 
 def test_environment_reproducibility_and_observation_shape() -> None:
@@ -128,6 +195,8 @@ def test_cli_help() -> None:
         text=True,
     )
     assert "evaluate" in result.stdout
+    assert "lm-train" in result.stdout
+    assert "individual" in result.stdout
 
 
 @pytest.mark.integration
