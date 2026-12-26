@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from xml.etree import ElementTree
 
 import pytest
 
@@ -10,6 +11,7 @@ from genesis.e03_cli import _reduce_world_events
 from genesis.experiments_goal03 import run_e03a, run_e03b, run_e03b_world
 from genesis.shared_world import SharedWorld, WorldConfig
 from genesis.tokenizer import ByteBPE
+from scripts.plot_goal03_hardening import _render
 
 
 def test_structured_memory_is_owner_scoped_and_validates_sources() -> None:
@@ -123,6 +125,36 @@ def test_checkpoint_tokenizer_validation_rejects_same_size_different_merges(tmp_
     assert first.vocab_size == second.vocab_size
     with pytest.raises(ValueError, match="SHA-256"):
         _validate_checkpoint_tokenizer(path, second, {"tokenizer_sha256": expected})
+
+
+def test_goal03_plot_is_vector_and_keeps_accuracy_inputs() -> None:
+    conditions = (
+        "learned_silent",
+        "learned_autonomous",
+        "predefined_reference",
+        "content_truthful",
+        "content_randomized",
+        "oracle",
+    )
+    summary = {
+        "preregistered_seed_set": [101, 102],
+        "e03a": {
+            str(capacity): {
+                "retention_accuracy": {"mean": 0.5, "sample_sd": 0.1},
+                "generalization_accuracy": {"mean": 0.0, "sample_sd": 0.0},
+            }
+            for capacity in (6, 12, 24)
+        },
+        "e03b": {
+            condition: {"resource_collected": {"mean": 2.0, "sample_sd": 0.5}}
+            for condition in conditions
+        },
+    }
+    svg, data = _render(summary)
+    ElementTree.fromstring(svg)
+    assert "<svg" in svg
+    assert data["e03a_capacities"]["12"]["retention_mean"] == 0.5
+    assert data["e03b_collection"]["oracle"]["mean"] == 2.0
 
 
 def test_world_policy_input_is_local_and_snapshot_keeps_memory_provenance() -> None:
