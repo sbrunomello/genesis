@@ -21,6 +21,22 @@ def test_sensor_contract_exposes_only_resources_at_observer_node() -> None:
     assert not hasattr(observed, "resource_state")
 
 
+def test_policy_state_is_independent_of_map_specific_node_names() -> None:
+    first = SharedWorld(WorldConfig(seed=3))
+    second = SharedWorld(
+        WorldConfig(
+            seed=3,
+            nodes=("north", "east", "south", "west"),
+            starting_nodes=("north", "east", "south", "west"),
+            resource_sites=(("resource-0", "east", 2),),
+        )
+    )
+
+    first_state = first._state_key(first.sensor_view("agent-1"))
+    second_state = second._state_key(second.sensor_view("agent-1"))
+    assert first_state == second_state
+
+
 def test_simultaneous_collection_resolves_once_in_stable_agent_order() -> None:
     config = WorldConfig(
         seed=4,

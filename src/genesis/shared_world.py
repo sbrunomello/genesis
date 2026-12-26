@@ -161,8 +161,11 @@ class SharedWorld:
         )
 
     def _state_key(self, observation: WorldObservation) -> str:
-        visible = ",".join(item.resource_id for item in observation.visible_resources)
-        return f"{observation.node}|{visible}|energy={observation.energy > 0}"
+        """Encode only local percepts so a policy does not learn map-specific node names."""
+        visible = ",".join(
+            f"{item.resource_id}:{item.units}" for item in observation.visible_resources
+        )
+        return f"resources={visible}|energy={min(observation.energy, 3)}"
 
     def _available_actions(self, observation: WorldObservation) -> tuple[str, ...]:
         actions = ["move-left", "move-right", "wait"]

@@ -83,6 +83,8 @@ E03A compares a frozen baseline, sequential neural updates, limited replay, exac
 .\.venv\Scripts\python.exe -m genesis.e03_cli view results/world-resumed.json
 .\.venv\Scripts\python.exe -m genesis.e03_cli live --seed 29 --agents 4 --max-steps 100 --snapshot results/live-world.json
 .\.venv\Scripts\python.exe scripts/benchmark_shared_world.py --seeds 11 23 37 --steps 100
+.\.venv\Scripts\python.exe scripts/backup_evidence.py copy results/evidence/goal-03 E:\genesis-evidence-backup\goal-03
+.\.venv\Scripts\python.exe scripts/backup_evidence.py verify E:\genesis-evidence-backup\goal-03
 ```
 
 The viewer requires a desktop session and Tk support. E03A, E03B, and SharedWorld remain headless without it. Snapshot resume retains the original run ID and rejects hash mismatch or overwrite. Methods, controls, and limitations are documented in [E03](docs/experiments/E03.md).
