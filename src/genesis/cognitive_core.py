@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
+_ABSENT = object()
+
 
 @dataclass(frozen=True, slots=True)
 class Observation:
@@ -50,6 +52,7 @@ class IndividualMemory:
     max_semantic_facts: int = 1024
     max_contradictions_per_fact: int = 16
     legacy_receive_overwrite: bool = False
+    _transaction_log: list[dict[str, Any]] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -60,11 +63,39 @@ class IndividualMemory:
 
     def observe(self, item: Observation, at_step: int | None = None) -> None:
         """Keep a current evidence winner without discarding historical observations."""
+        key = (item.subject, item.relation)
+        record: dict[str, Any] | None = None
+        if self._transaction_log is not None:
+            evicted_key = (
+                next(iter(self.semantic))
+                if key not in self.semantic and len(self.semantic) >= self.max_semantic_facts
+                else None
+            )
+            keys = [key] + ([evicted_key] if evicted_key is not None else [])
+            record = {
+                "item": item,
+                "episode_removed": self.episodes[0]
+                if len(self.episodes) >= self.max_episodes
+                else _ABSENT,
+                "episode_added": False,
+                "semantic_before": {
+                    fact_key: self.semantic.get(fact_key, _ABSENT) for fact_key in keys
+                },
+                "contradictions_before": {
+                    fact_key: self.contradictions[fact_key].copy()
+                    if fact_key in self.contradictions
+                    else _ABSENT
+                    for fact_key in keys
+                },
+                "evicted_key": evicted_key,
+            }
+            self._transaction_log.append(record)
         if len(self.episodes) >= self.max_episodes:
             self.episodes.pop(0)
         self.episodes.append(item)
+        if record is not None:
+            record["episode_added"] = True
         as_of = at_step if at_step is not None else item.received_step or item.observed_step
-        key = (item.subject, item.relation)
         if self.legacy_receive_overwrite:
             if key not in self.semantic and len(self.semantic) >= self.max_semantic_facts:
                 oldest = next(iter(self.semantic))
@@ -96,6 +127,46 @@ class IndividualMemory:
                     : len(self.contradictions[key]) - self.max_contradictions_per_fact
                 ]
             self.semantic[key] = item
+
+    def begin_transaction(self) -> None:
+        """Enable an undo journal for bounded episodic and semantic updates."""
+        if self._transaction_log is not None:
+            raise RuntimeError("memory transaction is already active")
+        self._transaction_log = []
+
+    def commit_transaction(self) -> None:
+        """Discard memory undo records after the containing world round commits."""
+        self._transaction_log = None
+
+    def rollback_transaction(self) -> None:
+        """Undo observations made since begin_transaction without copying whole memories."""
+        if self._transaction_log is None:
+            return
+        for record in reversed(self._transaction_log):
+            if record["episode_added"]:
+                if self.episodes and self.episodes[-1] is record["item"]:
+                    self.episodes.pop()
+            if record["episode_removed"] is not _ABSENT:
+                self.episodes.insert(0, record["episode_removed"])
+            for key, old_item in record["semantic_before"].items():
+                if old_item is _ABSENT:
+                    self.semantic.pop(key, None)
+                else:
+                    self.semantic[key] = old_item
+            for key, old_items in record["contradictions_before"].items():
+                if old_items is _ABSENT:
+                    self.contradictions.pop(key, None)
+                elif key in self.contradictions:
+                    self.contradictions[key][:] = old_items
+                else:
+                    self.contradictions[key] = old_items.copy()
+            evicted_key = record["evicted_key"]
+            if evicted_key is not None:
+                restored = {evicted_key: record["semantic_before"][evicted_key]}
+                restored.update(self.semantic)
+                self.semantic.clear()
+                self.semantic.update(restored)
+        self._transaction_log = None
 
     def query(
         self, subject: str, relation: str, at_step: int | None = None, include_stale: bool = False

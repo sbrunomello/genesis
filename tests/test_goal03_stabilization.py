@@ -139,6 +139,26 @@ def test_agent_memory_caps_facts_and_contradictions_but_keeps_recent_history() -
     assert len(memory.episodes) == 4
 
 
+def test_memory_transaction_restores_evicted_semantics_and_contradictions() -> None:
+    memory = IndividualMemory(
+        "agent", max_episodes=1, max_semantic_facts=1, max_contradictions_per_fact=1
+    )
+    original = Observation("sensor", "resource", "located_at", "node-1", observed_step=0)
+    memory.observe(original, at_step=0)
+    memory.begin_transaction()
+    memory.observe(
+        Observation("sensor", "resource", "located_at", "node-2", observed_step=1),
+        at_step=1,
+    )
+    memory.observe(Observation("sensor", "other", "located_at", "node-3"), at_step=2)
+
+    memory.rollback_transaction()
+
+    assert memory.semantic == {("resource", "located_at"): original}
+    assert memory.contradictions == {}
+    assert memory.episodes == [original]
+
+
 def test_navigation_provenance_comes_from_owner_memory() -> None:
     world = SharedWorld(WorldConfig(seed=2))
     trusted = Observation(
@@ -237,6 +257,9 @@ def test_internal_round_failure_rolls_back_all_mutable_state(monkeypatch) -> Non
             seed=22,
             communication_mode="controlled",
             message_content_intervention="randomized",
+            max_memory_episodes=1,
+            max_memory_facts=3,
+            max_contradictions_per_fact=1,
             max_q_entries=1,
             max_policy_experiences=1,
         )
@@ -260,9 +283,9 @@ def test_internal_round_failure_rolls_back_all_mutable_state(monkeypatch) -> Non
     )
     receiver_fact = Observation(
         "sensor:local",
-        "private-resource",
+        "resource-0",
         "located_at",
-        "node-2",
+        "node-1",
         observer_id="agent-1",
         direct=True,
     )

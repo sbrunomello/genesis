@@ -290,10 +290,12 @@ class SharedWorld:
         checkpoint = self._capture_round_state()
         try:
             for agent in self.agents.values():
+                agent.memory.begin_transaction()
                 if type(agent.policy) is TabularQPolicy:
                     agent.policy.begin_transaction()
             result = self._step_once(actions, controlled_communication=controlled_communication)
             for agent in self.agents.values():
+                agent.memory.commit_transaction()
                 if type(agent.policy) is TabularQPolicy:
                     agent.policy.commit_transaction()
             return result
@@ -305,7 +307,6 @@ class SharedWorld:
         """Capture bounded mutable state without copying the append-only event history."""
         agents: dict[str, dict[str, Any]] = {}
         for agent_id, agent in self.agents.items():
-            memory = agent.memory
             policy_state: tuple[str, Any] = (
                 ("tabular", None)
                 if type(agent.policy) is TabularQPolicy
@@ -315,11 +316,6 @@ class SharedWorld:
                 "node": agent.node,
                 "energy": agent.energy,
                 "inventory": agent.inventory.copy(),
-                "episodes": memory.episodes.copy(),
-                "semantic": memory.semantic.copy(),
-                "contradictions": {
-                    key: value.copy() for key, value in memory.contradictions.items()
-                },
                 "policy": policy_state,
             }
         rngs = {
@@ -378,9 +374,7 @@ class SharedWorld:
             agent.node = saved["node"]
             agent.energy = saved["energy"]
             agent.inventory = saved["inventory"]
-            agent.memory.episodes = saved["episodes"]
-            agent.memory.semantic = saved["semantic"]
-            agent.memory.contradictions = saved["contradictions"]
+            agent.memory.rollback_transaction()
             policy_kind, policy_state = saved["policy"]
             if policy_kind == "tabular" and type(agent.policy) is TabularQPolicy:
                 agent.policy.rollback_transaction()
