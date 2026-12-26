@@ -6,6 +6,8 @@
 
 **Implementation observation.** Added a separate `SharedWorld` engine with per-agent tabular Q updates, owner-scoped structured memory, local sensing, authorized typed communication, finite energy and resources, simultaneous ID-ordered collection, and an event log. Versioned snapshots have SHA-256 manifests and refuse overwrite; the CLI can start, resume, view, or run a user-controlled live UI. The view adapter uses the same event stream. A first manual UI check showed its button advanced one event rather than one world step; the control now advances an entire step and reveals its events together. The live UI was visually exercised before this correction; a fresh visual check of the corrected UI and final benchmark results remain pending.
 
+**Benchmark protocol.** Added `scripts/benchmark_shared_world.py` to measure 100-step CPU runs across independent seeds, throughput and latency, traced Python allocation peak, serialized state size, event count, and individual Q-entry count. It saves each benchmark plus a state snapshot and hash manifest. The memory metric explicitly excludes native allocations and GPU memory. Final measurements are pending.
+
 **Deterministic validation.** Snapshot-resume tests include pending message delivery and compare the resumed document after five steps with an uninterrupted run. Sensor visibility, owner-scoped receipt, simultaneous resource scarcity, configuration bounds, hash corruption, CLI run identity, and the live-view event stream each have focused tests. Ruff and MyPy passed; after a test assertion correction, the full local suite passed 43 tests. Multi-rule seed runs and initial CPU/memory benchmark results remain pending.
 
 ## 2026-12-26 — E03B environmental-change extension
