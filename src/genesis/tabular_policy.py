@@ -44,6 +44,7 @@ class TabularQPolicy:
     learning_enabled: bool = True
     q_values: dict[str, float] = field(default_factory=dict)
     experiences: list[dict[str, Any]] = field(default_factory=list)
+    _transaction_log: list[dict[str, Any]] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 0.0 < self.learning_rate <= 1.0:
@@ -157,22 +158,75 @@ class TabularQPolicy:
             default=0.0,
         )
         old = self.q_values.get(action_key, 0.0)
+        had_action_value = action_key in self.q_values
+        evicted: tuple[str, float] | None = None
+        if not had_action_value and len(self.q_values) >= self.max_q_entries:
+            oldest_key = next(iter(self.q_values))
+            evicted = (oldest_key, self.q_values[oldest_key])
+        experience = {
+            "step": step,
+            "observation_state": current_key,
+            "action": self.action_key(action),
+            "reward": reward,
+            "next_state": self.state_key(next_observation),
+        }
+        remove_count = max(0, len(self.experiences) + 1 - self.max_experiences)
+        record = {
+            "action_key": action_key,
+            "had_action_value": had_action_value,
+            "old_action_value": old,
+            "evicted": evicted,
+            "q_written": False,
+            "experience": experience,
+            "experience_added": False,
+            "removed_experiences": tuple(self.experiences[:remove_count]),
+        }
+        if self._transaction_log is not None:
+            self._transaction_log.append(record)
         if action_key not in self.q_values and len(self.q_values) >= self.max_q_entries:
             self.q_values.pop(next(iter(self.q_values)))
         self.q_values[action_key] = old + self.learning_rate * (
             reward + self.discount_factor * future - old
         )
-        self.experiences.append(
-            {
-                "step": step,
-                "observation_state": current_key,
-                "action": self.action_key(action),
-                "reward": reward,
-                "next_state": self.state_key(next_observation),
-            }
-        )
+        record["q_written"] = True
+        self.experiences.append(experience)
+        record["experience_added"] = True
         if len(self.experiences) > self.max_experiences:
             del self.experiences[: len(self.experiences) - self.max_experiences]
+
+    def begin_transaction(self) -> None:
+        """Enable a bounded undo journal for world-step learning updates."""
+        if self._transaction_log is not None:
+            raise RuntimeError("policy transaction is already active")
+        self._transaction_log = []
+
+    def commit_transaction(self) -> None:
+        """Discard undo records after the containing world round commits."""
+        self._transaction_log = None
+
+    def rollback_transaction(self) -> None:
+        """Undo Q and experience changes made since begin_transaction."""
+        if self._transaction_log is None:
+            return
+        for record in reversed(self._transaction_log):
+            if record["q_written"]:
+                if record["had_action_value"]:
+                    self.q_values[record["action_key"]] = record["old_action_value"]
+                else:
+                    self.q_values.pop(record["action_key"], None)
+            evicted = record["evicted"]
+            if evicted is not None:
+                restored = {evicted[0]: evicted[1]}
+                restored.update(self.q_values)
+                self.q_values.clear()
+                self.q_values.update(restored)
+            if record["experience_added"] and self.experiences:
+                if self.experiences[-1] is record["experience"]:
+                    self.experiences.pop()
+                removed = record["removed_experiences"]
+                if removed:
+                    self.experiences[0:0] = removed
+        self._transaction_log = None
 
     def to_document(self) -> dict[str, Any]:
         return {

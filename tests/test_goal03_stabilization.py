@@ -237,8 +237,14 @@ def test_internal_round_failure_rolls_back_all_mutable_state(monkeypatch) -> Non
             seed=22,
             communication_mode="controlled",
             message_content_intervention="randomized",
+            max_q_entries=1,
+            max_policy_experiences=1,
         )
     )
+    policy = world.agents["agent-0"].policy
+    assert isinstance(policy, TabularQPolicy)
+    policy.q_values["preexisting"] = 0.75
+    policy.experiences.append({"step": 0, "action": "preexisting"})
     fact = Observation(
         "sensor:local",
         "shared-resource",

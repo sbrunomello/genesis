@@ -289,7 +289,14 @@ class SharedWorld:
             self._validate_action_map(actions, controlled_communication, preflight=True)
         checkpoint = self._capture_round_state()
         try:
-            return self._step_once(actions, controlled_communication=controlled_communication)
+            for agent in self.agents.values():
+                if type(agent.policy) is TabularQPolicy:
+                    agent.policy.begin_transaction()
+            result = self._step_once(actions, controlled_communication=controlled_communication)
+            for agent in self.agents.values():
+                if type(agent.policy) is TabularQPolicy:
+                    agent.policy.commit_transaction()
+            return result
         except Exception:
             self._restore_round_state(checkpoint)
             raise
@@ -300,10 +307,7 @@ class SharedWorld:
         for agent_id, agent in self.agents.items():
             memory = agent.memory
             policy_state: tuple[str, Any] = (
-                (
-                    "tabular",
-                    (agent.policy.q_values.copy(), agent.policy.experiences.copy()),
-                )
+                ("tabular", None)
                 if type(agent.policy) is TabularQPolicy
                 else ("copy", deepcopy(agent.policy))
             )
@@ -379,9 +383,7 @@ class SharedWorld:
             agent.memory.contradictions = saved["contradictions"]
             policy_kind, policy_state = saved["policy"]
             if policy_kind == "tabular" and type(agent.policy) is TabularQPolicy:
-                agent.policy.q_values.clear()
-                agent.policy.q_values.update(policy_state[0])
-                agent.policy.experiences[:] = policy_state[1]
+                agent.policy.rollback_transaction()
             else:
                 agent.policy = self._restore_policy(agent.policy, policy_state)
         self._pending_messages = checkpoint["pending_messages"]
