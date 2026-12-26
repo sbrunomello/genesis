@@ -359,7 +359,7 @@ def _view_document(
 
 def _normalize_world_document(document: dict[str, Any]) -> dict[str, Any]:
     """Adapt a checkpoint to the common replay-view fields without exposing future events."""
-    if document.get("format_version") != 1 or "resource_state" not in document:
+    if document.get("format_version") != 2 or "resource_state" not in document:
         return document
     config = document["config"]
     return {
@@ -368,10 +368,12 @@ def _normalize_world_document(document: dict[str, Any]) -> dict[str, Any]:
         "agents": len(config["agent_ids"]),
         "agent_ids": config["agent_ids"],
         "agent_q_entries": {
-            agent_id: len(agent["q_values"]) for agent_id, agent in document["agents"].items()
+            agent_id: len(agent["policy"]["q_values"])
+            for agent_id, agent in document["agents"].items()
         },
         "agent_experience_counts": {
-            agent_id: len(agent["experiences"]) for agent_id, agent in document["agents"].items()
+            agent_id: len(agent["policy"]["experiences"])
+            for agent_id, agent in document["agents"].items()
         },
         "initial_agent_nodes": document.get("initial_agent_nodes", {}),
         "initial_resource_location": config["resource_sites"][0][1],

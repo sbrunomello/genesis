@@ -9,14 +9,17 @@ import platform
 import random
 import subprocess
 import uuid
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from genesis.cognitive_core import IndividualMemory, Observation
+from genesis.tabular_policy import IndividualPolicy, TabularQPolicy
+from genesis.world_contracts import AgentAction, VisibleResource, WorldObservation
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,47 +81,32 @@ class WorldConfig:
             raise ValueError("exploration_rate must be in [0, 1]")
 
 
-@dataclass(frozen=True, slots=True)
-class VisibleResource:
-    resource_id: str
-    units: int
-
-
-@dataclass(frozen=True, slots=True)
-class WorldObservation:
-    """Sensor output available to exactly one individual at a simulation step."""
-
-    observer_id: str
-    step: int
-    node: str
-    neighbors: tuple[str, str]
-    energy: int
-    visible_resources: tuple[VisibleResource, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AgentAction:
-    """Action request accepted by the environment's actuator boundary."""
-
-    kind: str
-    target: str | None = None
-    observation: Observation | None = None
-
-
 @dataclass(slots=True)
 class WorldAgent:
     agent_id: str
     node: str
     energy: int
     memory: IndividualMemory
-    q_values: dict[str, float] = field(default_factory=dict)
-    experiences: list[dict[str, Any]] = field(default_factory=list)
+    policy: IndividualPolicy
+
+    @property
+    def q_values(self) -> dict[str, float]:
+        return self.policy.q_values if isinstance(self.policy, TabularQPolicy) else {}
+
+    @property
+    def experiences(self) -> list[dict[str, Any]]:
+        return self.policy.experiences if isinstance(self.policy, TabularQPolicy) else []
 
 
 class SharedWorld:
     """Deterministic, resumable ring world with owner-scoped Q-learning agents."""
 
-    def __init__(self, config: WorldConfig, run_id: str | None = None) -> None:
+    def __init__(
+        self,
+        config: WorldConfig,
+        run_id: str | None = None,
+        policy_factory: Callable[[str, WorldConfig], IndividualPolicy] | None = None,
+    ) -> None:
         self.config = config
         self.run_id = (
             run_id or f"world-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
@@ -137,6 +125,7 @@ class SharedWorld:
                 else config.nodes[index % len(config.nodes)],
                 config.initial_energy,
                 IndividualMemory(agent_id),
+                (policy_factory or _default_policy)(agent_id, config),
             )
             for index, agent_id in enumerate(config.agent_ids)
         }
@@ -159,37 +148,6 @@ class SharedWorld:
         return WorldObservation(
             agent_id, self.step_index, agent.node, neighbors, agent.energy, visible
         )
-
-    def _state_key(self, observation: WorldObservation) -> str:
-        """Encode only local percepts so a policy does not learn map-specific node names."""
-        visible = ",".join(
-            f"{item.resource_id}:{item.units}" for item in observation.visible_resources
-        )
-        return f"resources={visible}|energy={min(observation.energy, 3)}"
-
-    def _available_actions(self, observation: WorldObservation) -> tuple[str, ...]:
-        actions = ["move-left", "move-right", "wait"]
-        if observation.visible_resources and observation.energy >= self.config.collection_cost:
-            actions.append("collect")
-        return tuple(actions)
-
-    def _choose_action(self, agent: WorldAgent, observation: WorldObservation) -> AgentAction:
-        if observation.energy <= 0:
-            return AgentAction("wait")
-        state = self._state_key(observation)
-        available = self._available_actions(observation)
-        if self.rng.random() < self.config.exploration_rate:
-            selected = self.rng.choice(available)
-        else:
-            values = [agent.q_values.get(f"{state}|{action}", 0.0) for action in available]
-            best = max(values)
-            selected = self.rng.choice(
-                [action for action, value in zip(available, values, strict=True) if value == best]
-            )
-        resource_id = (
-            observation.visible_resources[0].resource_id if observation.visible_resources else None
-        )
-        return AgentAction(selected, resource_id)
 
     def step(self, actions: dict[str, AgentAction] | None = None) -> list[dict[str, Any]]:
         """Resolve one simultaneous action round and learn from its consequences."""
@@ -233,7 +191,7 @@ class SharedWorld:
             agent_id: (
                 actions[agent_id]
                 if actions is not None and agent_id in actions
-                else self._choose_action(self.agents[agent_id], observation)
+                else self.agents[agent_id].policy.act(observation, self.rng)
             )
             for agent_id, observation in observations.items()
         }
@@ -320,30 +278,9 @@ class SharedWorld:
             agent = self.agents[agent_id]
             previous = observations[agent_id]
             next_observation = self.sensor_view(agent_id)
-            current_key = self._state_key(previous)
-            action_key = f"{current_key}|{action.kind}"
-            next_actions = (
-                self._available_actions(next_observation) if agent.energy > 0 else ("wait",)
+            agent.policy.learn(
+                previous, action, reward[agent_id], next_observation, self.step_index
             )
-            future = max(
-                (
-                    agent.q_values.get(f"{self._state_key(next_observation)}|{item}", 0.0)
-                    for item in next_actions
-                ),
-                default=0.0,
-            )
-            old = agent.q_values.get(action_key, 0.0)
-            agent.q_values[action_key] = old + self.config.learning_rate * (
-                reward[agent_id] + self.config.discount_factor * future - old
-            )
-            experience = {
-                "step": self.step_index,
-                "observation_state": current_key,
-                "action": action.kind,
-                "reward": reward[agent_id],
-                "next_state": self._state_key(next_observation),
-            }
-            agent.experiences.append(experience)
         self.step_index += 1
         return self.events[start:]
 
@@ -390,8 +327,7 @@ class SharedWorld:
                     "node": agent.node,
                     "energy": agent.energy,
                     "memory_episodes": [asdict(item) for item in agent.memory.episodes],
-                    "q_values": agent.q_values,
-                    "experiences": agent.experiences,
+                    "policy": agent.policy.to_document(),
                 }
                 for agent_id, agent in self.agents.items()
             },
@@ -438,8 +374,7 @@ class SharedWorld:
                 node,
                 energy,
                 memory,
-                {str(key): float(value) for key, value in raw_agent["q_values"].items()},
-                list(raw_agent["experiences"]),
+                TabularQPolicy.from_document(raw_agent["policy"]),
             )
         world.events = list(document["events"])
         world._pending_messages = list(document["pending_messages"])
@@ -485,6 +420,15 @@ class SharedWorld:
         if world.run_id != manifest["run_id"] or world.step_index != manifest["step_index"]:
             raise ValueError("snapshot identity does not match its manifest")
         return world
+
+
+def _default_policy(_agent_id: str, config: WorldConfig) -> IndividualPolicy:
+    return TabularQPolicy(
+        config.learning_rate,
+        config.discount_factor,
+        config.exploration_rate,
+        config.collection_cost,
+    )
 
 
 def _nested_tuple(value: Any) -> Any:

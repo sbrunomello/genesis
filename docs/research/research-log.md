@@ -1,5 +1,13 @@
 # Research log
 
+## 2026-12-26 — Policy and environment decoupling
+
+**Architecture observation.** A source review found that the first SharedWorld implementation placed Q action selection and updates directly in the simulation engine. This was an implementation boundary defect relative to the project policy that simulation must remain independent from model architecture.
+
+**Correction.** Moved the observation and action contracts into `world_contracts.py`, moved tabular action selection and learning into per-individual `TabularQPolicy`, and changed SharedWorld to delegate through an injectable `IndividualPolicy` protocol. Format version 2 snapshots store tagged per-agent policy state. The default Q implementation is registered for resume; custom injected policy types currently run in memory and require a serializer registration to resume. A deterministic contract test confirms the world delegates both action selection and updates to an injected policy.
+
+**Validation observation.** Full local validation passed: 47 tests, Ruff and MyPy. Earlier benchmark numbers describe the pre-decoupling engine and are superseded; a fresh three-seed benchmark against the committed implementation is pending.
+
 ## 2026-12-26 — Persistent SharedWorld and procedural-rule extension
 
 **Predeclared engineering check.** Establish a bounded graph world with explicit resource and action rules, local sensor outputs, typed actions and feedback. Test that individual learning tables, memories, body/environment state, events, pending messages, RNG state, seed, and execution identity survive a snapshot and produce the same continued trajectory as an uninterrupted run. Add distinct procedural E03A rules as separately recorded conditions. No learning convergence criterion was declared.

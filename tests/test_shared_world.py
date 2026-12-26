@@ -8,6 +8,7 @@ import pytest
 from genesis.cognitive_core import Observation
 from genesis.e03_cli import _normalize_world_document, main
 from genesis.shared_world import AgentAction, SharedWorld, WorldConfig
+from genesis.tabular_policy import TabularQPolicy
 
 
 def test_sensor_contract_exposes_only_resources_at_observer_node() -> None:
@@ -32,9 +33,37 @@ def test_policy_state_is_independent_of_map_specific_node_names() -> None:
         )
     )
 
-    first_state = first._state_key(first.sensor_view("agent-1"))
-    second_state = second._state_key(second.sensor_view("agent-1"))
+    first_state = TabularQPolicy.state_key(first.sensor_view("agent-1"))
+    second_state = TabularQPolicy.state_key(second.sensor_view("agent-1"))
     assert first_state == second_state
+
+
+def test_world_delegates_action_and_learning_to_injected_policy() -> None:
+    class RecordingPolicy:
+        def __init__(self) -> None:
+            self.actions = 0
+            self.updates = 0
+
+        def act(self, observation, rng):
+            self.actions += 1
+            return AgentAction("wait")
+
+        def learn(self, observation, action, reward, next_observation, step):
+            self.updates += 1
+
+        def to_document(self):
+            return {"type": "recording"}
+
+    policies = {}
+
+    def make_policy(agent_id, _config):
+        policies[agent_id] = RecordingPolicy()
+        return policies[agent_id]
+
+    world = SharedWorld(WorldConfig(seed=5), policy_factory=make_policy)
+    world.step()
+
+    assert all(policy.actions == policy.updates == 1 for policy in policies.values())
 
 
 def test_simultaneous_collection_resolves_once_in_stable_agent_order() -> None:
