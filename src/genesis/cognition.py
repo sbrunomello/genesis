@@ -1,0 +1,256 @@
+"""Small decoder-only language model and training utilities for Genesis LM."""
+
+from __future__ import annotations
+
+import json
+import platform
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, cast
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+@dataclass(frozen=True, slots=True)
+class ModelConfig:
+    vocab_size: int
+    width: int = 64
+    heads: int = 4
+    layers: int = 2
+    context_length: int = 128
+    feedforward_width: int = 128
+    dropout: float = 0.1
+
+    def __post_init__(self) -> None:
+        if self.vocab_size < 8 or self.width < 1 or self.heads < 1 or self.width % self.heads:
+            raise ValueError("vocab_size >= 8 and width divisible by positive heads required")
+        if self.layers < 1 or self.context_length < 2 or self.feedforward_width < 1:
+            raise ValueError("layers, context length, and feedforward width must be positive")
+        if not 0 <= self.dropout < 1:
+            raise ValueError("dropout must be in [0, 1)")
+
+
+class CausalBlock(nn.Module):
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.attention_norm = nn.LayerNorm(config.width)
+        self.attention = nn.MultiheadAttention(
+            config.width, config.heads, dropout=config.dropout, batch_first=True
+        )
+        self.feedforward_norm = nn.LayerNorm(config.width)
+        self.feedforward = nn.Sequential(
+            nn.Linear(config.width, config.feedforward_width),
+            nn.GELU(),
+            nn.Linear(config.feedforward_width, config.width),
+            nn.Dropout(config.dropout),
+        )
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        length = values.shape[1]
+        mask = torch.triu(
+            torch.ones(length, length, dtype=torch.bool, device=values.device), diagonal=1
+        )
+        normalized = self.attention_norm(values)
+        attended = self.attention(
+            normalized, normalized, normalized, attn_mask=mask, need_weights=False
+        )[0]
+        values = values + attended
+        return cast(torch.Tensor, values + self.feedforward(self.feedforward_norm(values)))
+
+
+class GenesisLM(nn.Module):
+    """Autoregressive transformer with learned absolute positions."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.token_embedding = nn.Embedding(config.vocab_size, config.width)
+        self.position_embedding = nn.Embedding(config.context_length, config.width)
+        self.dropout = nn.Dropout(config.dropout)
+        self.blocks = nn.ModuleList(CausalBlock(config) for _ in range(config.layers))
+        self.final_norm = nn.LayerNorm(config.width)
+        self.output = nn.Linear(config.width, config.vocab_size, bias=False)
+        self.output.weight = self.token_embedding.weight
+
+    def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
+        if token_ids.ndim != 2 or token_ids.shape[1] > self.config.context_length:
+            raise ValueError("input must be [batch, length] within configured context length")
+        positions = torch.arange(token_ids.shape[1], device=token_ids.device)
+        values = self.dropout(self.token_embedding(token_ids) + self.position_embedding(positions))
+        for block in self.blocks:
+            values = block(values)
+        return cast(torch.Tensor, self.output(self.final_norm(values)))
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        if max_new_tokens < 0 or temperature <= 0 or (top_k is not None and top_k < 1):
+            raise ValueError("invalid generation settings")
+        self.eval()
+        output = input_ids
+        for _ in range(max_new_tokens):
+            context = output[:, -self.config.context_length :]
+            logits = self(context)[:, -1, :] / temperature
+            if top_k is not None:
+                values, _ = torch.topk(logits, min(top_k, logits.shape[-1]))
+                logits[logits < values[:, [-1]]] = -torch.inf
+            probabilities = torch.softmax(logits, dim=-1)
+            next_token = torch.multinomial(probabilities, 1, generator=generator)
+            output = torch.cat((output, next_token), dim=1)
+        return output
+
+
+def parameter_count(model: nn.Module) -> int:
+    return sum(parameter.numel() for parameter in model.parameters())
+
+
+def save_lm_checkpoint(
+    path: Path,
+    model: GenesisLM,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    metadata: dict[str, Any],
+) -> None:
+    """Atomically replace a checkpoint so interruption cannot truncate its predecessor."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    torch.save(
+        {
+            "format_version": 1,
+            "model_config": asdict(model.config),
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "step": step,
+            "metadata": metadata,
+        },
+        temporary,
+    )
+    temporary.replace(path)
+
+
+def load_lm_checkpoint(
+    path: Path, device: torch.device, optimizer: torch.optim.Optimizer | None = None
+) -> tuple[GenesisLM, int, dict[str, Any]]:
+    payload = torch.load(path, map_location=device, weights_only=True)
+    if payload.get("format_version") != 1:
+        raise ValueError("unsupported Genesis LM checkpoint")
+    model = GenesisLM(ModelConfig(**payload["model_config"])).to(device)
+    model.load_state_dict(payload["model"])
+    if optimizer is not None:
+        optimizer.load_state_dict(payload["optimizer"])
+    return model, int(payload["step"]), payload["metadata"]
+
+
+def train_lm(
+    model: GenesisLM,
+    train_ids: list[int],
+    validation_ids: list[int],
+    steps: int,
+    batch_size: int,
+    learning_rate: float,
+    seed: int,
+    device: torch.device,
+    checkpoint: Path,
+    log_path: Path,
+    resume: bool = False,
+    experiment_metadata: dict[str, Any] | None = None,
+) -> dict[str, float | int]:
+    if steps < 1 or batch_size < 1 or learning_rate <= 0:
+        raise ValueError("steps, batch size, and learning rate must be positive")
+    context = model.config.context_length
+    if len(train_ids) <= context or len(validation_ids) <= context:
+        raise ValueError("train and validation sequences must exceed context length")
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+    start_step = 0
+    if resume and checkpoint.exists():
+        model, start_step, _ = load_lm_checkpoint(checkpoint, device, optimizer)
+    model.to(device)
+    train = torch.tensor(train_ids, dtype=torch.long, device=device)
+    validation = torch.tensor(validation_ids, dtype=torch.long, device=device)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+
+    def batch(source: torch.Tensor, batch_seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+        rng = torch.Generator(device="cpu").manual_seed(batch_seed)
+        starts = torch.tensor(
+            torch.randint(source.numel() - context, (batch_size,), generator=rng).tolist(),
+            device=device,
+        )
+        offsets = torch.arange(context, device=device)
+        x = source[starts[:, None] + offsets]
+        y = source[starts[:, None] + offsets + 1]
+        return x, y
+
+    last_loss = 0.0
+    for step in range(start_step + 1, start_step + steps + 1):
+        model.train()
+        x, y = batch(train, seed + step)
+        logits = model(x)
+        loss = F.cross_entropy(logits.reshape(-1, model.config.vocab_size), y.reshape(-1))
+        optimizer.zero_grad(set_to_none=True)
+        cast(Any, loss).backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        last_loss = float(loss.detach().cpu())
+        if step == start_step + steps or step % max(1, steps // 10) == 0:
+            model.eval()
+            with torch.inference_mode():
+                vx, vy = batch(validation, seed + step)
+                validation_loss = float(
+                    F.cross_entropy(
+                        model(vx).reshape(-1, model.config.vocab_size), vy.reshape(-1)
+                    ).cpu()
+                )
+            record = {"step": step, "training_loss": last_loss, "validation_loss": validation_loss}
+            with log_path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, sort_keys=True) + "\n")
+            save_lm_checkpoint(
+                checkpoint,
+                model,
+                optimizer,
+                step,
+                {
+                    "seed": seed,
+                    "device": str(device),
+                    "steps_this_invocation": steps,
+                    "torch_version": str(torch.__version__),
+                    "python_version": sys.version,
+                    "platform": platform.platform(),
+                    "model_config": asdict(model.config),
+                    **(experiment_metadata or {}),
+                },
+            )
+    elapsed = time.perf_counter() - started
+    result: dict[str, float | int] = {
+        "training_loss": last_loss,
+        "training_seconds": elapsed,
+        "tokens_processed": steps * batch_size * context,
+        "tokens_per_second": steps * batch_size * context / elapsed,
+    }
+    save_lm_checkpoint(
+        checkpoint,
+        model,
+        optimizer,
+        start_step + steps,
+        {
+            "seed": seed,
+            "device": str(device),
+            "torch_version": str(torch.__version__),
+            "python_version": sys.version,
+            "platform": platform.platform(),
+            "model_config": asdict(model.config),
+            **(experiment_metadata or {}),
+            **result,
+        },
+    )
+    return result

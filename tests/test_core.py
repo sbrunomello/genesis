@@ -128,6 +128,8 @@ def test_cli_help() -> None:
         text=True,
     )
     assert "evaluate" in result.stdout
+    assert "lm-train" in result.stdout
+    assert "individual" in result.stdout
 
 
 @pytest.mark.integration

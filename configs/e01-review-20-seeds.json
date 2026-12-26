@@ -1,0 +1,11 @@
+{
+  "episodes": 10000,
+  "seeds": [61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157],
+  "symbols": 4,
+  "hidden_size": 32,
+  "learning_rate": 0.01,
+  "baseline_rate": 0.05,
+  "eval_episodes": 2000,
+  "eval_interval": 200,
+  "device": "cpu"
+}

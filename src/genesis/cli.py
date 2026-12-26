@@ -16,10 +16,14 @@ import torch
 
 from genesis import __version__
 from genesis.checkpoint import load_checkpoint
+from genesis.cognition import GenesisLM, ModelConfig, load_lm_checkpoint, parameter_count, train_lm
 from genesis.config import ExperimentConfig, load_config
-from genesis.experiment import GroupResult, evaluate_pair, resolve_device, run_seed
+from genesis.experiment import GroupResult, evaluate_pair, resolve_device, run_seed, seed_everything
+from genesis.individual import IndividualStore
+from genesis.knowledge import STARTER_DOCUMENTS, write_dataset
 from genesis.report import generate_report
 from genesis.telemetry import persist, read_results
+from genesis.tokenizer import ByteBPE
 
 
 class _JsonFormatter(logging.Formatter):
@@ -92,6 +96,56 @@ def _parser() -> argparse.ArgumentParser:
     query = commands.add_parser("list", help="list records from the latest or selected run")
     query.add_argument("--database", type=Path, default=Path("results/e01.sqlite3"))
     query.add_argument("--run-id")
+    data = commands.add_parser(
+        "prepare-data", help="write the original starter corpus and split manifest"
+    )
+    data.add_argument("--output", type=Path, default=Path("results/datasets/starter"))
+    tok = commands.add_parser(
+        "train-tokenizer", help="train a byte BPE tokenizer on training documents"
+    )
+    tok.add_argument("--dataset", type=Path, default=Path("results/datasets/starter"))
+    tok.add_argument("--output", type=Path, default=Path("results/tokenizer.json"))
+    tok.add_argument("--vocab-size", type=int, default=320)
+    inspect = commands.add_parser("lm-inspect", help="inspect a Genesis LM configuration")
+    inspect.add_argument("--vocab-size", type=int, default=320)
+    inspect.add_argument("--profile", choices=("smoke", "development", "research"), default="smoke")
+    train = commands.add_parser("lm-train", help="pretrain Genesis LM from random weights")
+    train.add_argument("--dataset", type=Path, default=Path("results/datasets/starter"))
+    train.add_argument("--tokenizer", type=Path, default=Path("results/tokenizer.json"))
+    train.add_argument("--checkpoint", type=Path, default=Path("results/checkpoints/genesis-lm.pt"))
+    train.add_argument("--steps", type=int, default=100)
+    train.add_argument("--batch-size", type=int, default=8)
+    train.add_argument("--seed", type=int, default=17)
+    train.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    train.add_argument("--resume", action="store_true")
+    generate = commands.add_parser("lm-generate", help="generate text from a Genesis LM checkpoint")
+    generate.add_argument("checkpoint", type=Path)
+    generate.add_argument("--tokenizer", type=Path, default=Path("results/tokenizer.json"))
+    generate.add_argument("--prompt", required=True)
+    generate.add_argument("--tokens", type=int, default=40)
+    generate.add_argument("--temperature", type=float, default=0.8)
+    generate.add_argument("--top-k", type=int, default=20)
+    evaluation = commands.add_parser(
+        "lm-evaluate", help="compare random initialization and a trained checkpoint"
+    )
+    evaluation.add_argument("checkpoint", type=Path)
+    evaluation.add_argument("--dataset", type=Path, default=Path("results/datasets/starter"))
+    evaluation.add_argument("--tokenizer", type=Path, default=Path("results/tokenizer.json"))
+    people = commands.add_parser(
+        "individual", help="create/list individuals or manage private memories"
+    )
+    people.add_argument("action", choices=("create", "list", "remember", "recall"))
+    people.add_argument("--database", type=Path, default=Path("results/individuals.sqlite3"))
+    people.add_argument("--id")
+    people.add_argument("--name")
+    people.add_argument("--text")
+    people.add_argument("--source", default="researcher-provided")
+    chat = commands.add_parser("chat", help="interact with one individual in the terminal")
+    chat.add_argument("--id", required=True)
+    chat.add_argument("--database", type=Path, default=Path("results/individuals.sqlite3"))
+    chat.add_argument("--checkpoint", type=Path, default=Path("results/checkpoints/genesis-lm.pt"))
+    chat.add_argument("--tokenizer", type=Path, default=Path("results/tokenizer.json"))
+    chat.add_argument("--tokens", type=int, default=40)
     return parser
 
 
@@ -114,6 +168,244 @@ def main() -> None:
                 indent=2,
             )
         )
+        return
+    if args.command == "prepare-data":
+        print(json.dumps(write_dataset(args.output, list(STARTER_DOCUMENTS)), indent=2))
+        return
+    if args.command == "train-tokenizer":
+        documents = [
+            json.loads(line)
+            for line in (args.dataset / "train.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        tokenizer = ByteBPE()
+        tokenizer.train([item["text"] for item in documents], args.vocab_size)
+        tokenizer.save(args.output)
+        print(json.dumps({"vocab_size": tokenizer.vocab_size, "path": str(args.output)}))
+        return
+    if args.command == "lm-inspect":
+        profiles = {
+            "smoke": (16, 1, 1, 32, 32),
+            "development": (64, 4, 2, 128, 128),
+            "research": (128, 4, 4, 256, 512),
+        }
+        width, heads, layers, context, inner = profiles[args.profile]
+        model = GenesisLM(ModelConfig(args.vocab_size, width, heads, layers, context, inner))
+        print(
+            json.dumps(
+                {
+                    "profile": args.profile,
+                    "config": model.config.__dict__
+                    if hasattr(model.config, "__dict__")
+                    else {
+                        "vocab_size": args.vocab_size,
+                        "width": width,
+                        "heads": heads,
+                        "layers": layers,
+                        "context_length": context,
+                        "feedforward_width": inner,
+                        "dropout": 0.1,
+                    },
+                    "parameters": parameter_count(model),
+                    "device": "uninitialized CPU",
+                },
+                indent=2,
+            )
+        )
+        return
+    if args.command == "lm-train":
+        if args.device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but unavailable in this PyTorch environment")
+        tokenizer = ByteBPE.load(args.tokenizer)
+        train_docs = [
+            json.loads(line)
+            for line in (args.dataset / "train.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        valid_docs = [
+            json.loads(line)
+            for line in (args.dataset / "validation.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        profile = ModelConfig(tokenizer.vocab_size, 32, 4, 2, 64, 64, 0.1)
+        seed_everything(args.seed)
+        model = GenesisLM(profile)
+        result = train_lm(
+            model,
+            [token for doc in train_docs for token in tokenizer.encode(doc["text"] + "\n")],
+            [token for doc in valid_docs for token in tokenizer.encode(doc["text"] + "\n")],
+            args.steps,
+            args.batch_size,
+            0.001,
+            args.seed,
+            torch.device(args.device),
+            args.checkpoint,
+            Path("results/e02-training.jsonl"),
+            args.resume,
+            {
+                "dataset_sha256": hashlib.sha256(
+                    (args.dataset / "manifest.json").read_bytes()
+                ).hexdigest(),
+                "tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
+            },
+        )
+        print(
+            json.dumps(
+                {
+                    **result,
+                    "parameters": parameter_count(model),
+                    "device": args.device,
+                    "seed": args.seed,
+                    "checkpoint": str(args.checkpoint),
+                },
+                indent=2,
+            )
+        )
+        return
+    if args.command == "lm-generate":
+        tokenizer = ByteBPE.load(args.tokenizer)
+        model, _, _ = load_lm_checkpoint(args.checkpoint, torch.device("cpu"))
+        prompt = torch.tensor([tokenizer.encode(args.prompt)], dtype=torch.long)
+        sampled = model.generate(
+            prompt, args.tokens, args.temperature, args.top_k, torch.Generator().manual_seed(0)
+        )
+        print(tokenizer.decode(sampled[0].tolist()))
+        return
+    if args.command == "lm-evaluate":
+        tokenizer = ByteBPE.load(args.tokenizer)
+        valid_docs = [
+            json.loads(line)
+            for line in (args.dataset / "validation.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        train_docs = [
+            json.loads(line)
+            for line in (args.dataset / "train.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        train_sequence = [
+            token for doc in train_docs for token in tokenizer.encode(doc["text"] + "\n")
+        ]
+        sequence = torch.tensor(
+            [token for doc in valid_docs for token in tokenizer.encode(doc["text"] + "\n")],
+            dtype=torch.long,
+        )
+        trained, _, metadata = load_lm_checkpoint(args.checkpoint, torch.device("cpu"))
+        seed_everything(int(metadata["seed"]))
+        random_model = GenesisLM(trained.config)
+        trained.eval()
+        random_model.eval()
+        with torch.inference_mode():
+
+            def measure(model: GenesisLM) -> float:
+                total_loss = 0.0
+                count = 0
+                for start in range(0, sequence.numel() - 1, model.config.context_length):
+                    tokens = sequence[start : start + model.config.context_length + 1]
+                    if tokens.numel() < 2:
+                        continue
+                    logits = model(tokens[:-1].unsqueeze(0))
+                    total_loss += float(
+                        torch.nn.functional.cross_entropy(
+                            logits.reshape(-1, model.config.vocab_size),
+                            tokens[1:].reshape(-1),
+                            reduction="sum",
+                        )
+                    )
+                    count += tokens.numel() - 1
+                return total_loss / count
+
+            random_loss, trained_loss = measure(random_model), measure(trained)
+            frequencies = (
+                torch.bincount(
+                    torch.tensor(train_sequence, dtype=torch.long), minlength=tokenizer.vocab_size
+                ).to(torch.float64)
+                + 1.0
+            )
+            unigram_loss = float(-torch.log((frequencies / frequencies.sum())[sequence[1:]]).mean())
+        prompt = torch.tensor([tokenizer.encode("A triangle has")], dtype=torch.long)
+        random_sample = random_model.generate(
+            prompt, 16, 0.8, 20, torch.Generator().manual_seed(21)
+        )
+        trained_sample = trained.generate(prompt, 16, 0.8, 20, torch.Generator().manual_seed(21))
+        fact_probes = [
+            ("What does a ruler measure? Answer:", "length"),
+            ("What reflects sunlight? Answer:", "moon"),
+            ("What can make a dry path wet? Answer:", "rain"),
+            ("What is a wheel part of? Answer:", "bicycle"),
+        ]
+        fact_results: list[dict[str, str | bool]] = []
+        for fact_question, expected in fact_probes:
+            probe = torch.tensor([tokenizer.encode(fact_question)], dtype=torch.long)
+            sample = trained.generate(probe, 28, 0.8, 20, torch.Generator().manual_seed(23))
+            answer = tokenizer.decode(sample[0, probe.shape[1] :].tolist())
+            fact_results.append(
+                {
+                    "question": fact_question,
+                    "expected_term": expected,
+                    "generated_answer": answer,
+                    "exact_term_present": expected in answer.casefold(),
+                }
+            )
+        record = {
+            "seed": metadata["seed"],
+            "device": "cpu",
+            "python_version": metadata.get("python_version"),
+            "torch_version": metadata.get("torch_version"),
+            "numpy_version": np.__version__,
+            "platform": metadata.get("platform"),
+            "model_config": metadata.get("model_config"),
+            "dataset_sha256": metadata.get("dataset_sha256"),
+            "tokenizer_sha256": metadata.get("tokenizer_sha256"),
+            "training_seconds": metadata.get("training_seconds"),
+            "tokens_processed": metadata.get("tokens_processed"),
+            "parameters": parameter_count(trained),
+            "vocab_size": tokenizer.vocab_size,
+            "validation_tokens": sequence.numel(),
+            "random_validation_loss": random_loss,
+            "random_perplexity": float(np.exp(random_loss)),
+            "trained_validation_loss": trained_loss,
+            "trained_perplexity": float(np.exp(trained_loss)),
+            "unigram_validation_loss": unigram_loss,
+            "unigram_perplexity": float(np.exp(unigram_loss)),
+            "validation_loss_delta": trained_loss - random_loss,
+            "prompt": "A triangle has",
+            "random_output": tokenizer.decode(random_sample[0].tolist()),
+            "trained_output": tokenizer.decode(trained_sample[0].tolist()),
+            "heldout_fact_probes": fact_results,
+            "heldout_fact_exact_term_accuracy": sum(
+                bool(item["exact_term_present"]) for item in fact_results
+            )
+            / len(fact_results),
+            "cuda_available": torch.cuda.is_available(),
+        }
+        Path("results/e02-evaluation.json").write_text(
+            json.dumps(record, indent=2), encoding="utf-8"
+        )
+        print(json.dumps(record, indent=2))
+        return
+    if args.command == "individual":
+        store = IndividualStore(args.database)
+        if args.action == "create":
+            print(store.create(args.name or "", "genesis-lm-v0.2"))
+        elif args.action == "list":
+            print(json.dumps(store.list_individuals(), indent=2))
+        elif args.action == "remember":
+            print(store.remember(args.id or "", args.text or "", args.source))
+        else:
+            print(json.dumps(store.recall(args.id or "", args.text or ""), indent=2))
+        return
+    if args.command == "chat":
+        store = IndividualStore(args.database)
+        model, _, _ = load_lm_checkpoint(args.checkpoint, torch.device("cpu"))
+        tokenizer = ByteBPE.load(args.tokenizer)
+        print("Genesis experimental session. Enter /exit to stop.")
+        while True:
+            question = input("> ").strip()
+            if question == "/exit":
+                break
+            memories = store.recall(args.id, question, limit=3)
+            memory_context = "\n".join(item["text"] for item in memories)
+            chat_prompt = f"Memory: {memory_context}\nQuestion: {question}\nAnswer:"
+            prompt_tokens = tokenizer.encode(chat_prompt)[-model.config.context_length :]
+            input_ids = torch.tensor([prompt_tokens], dtype=torch.long)
+            generated = model.generate(input_ids, args.tokens, 0.8, 20)
+            print(tokenizer.decode(generated[0, len(prompt_tokens) :].tolist()).strip())
         return
     if args.command == "run":
         if args.config is not None:
@@ -177,10 +469,7 @@ def main() -> None:
             "parameter_count",
             "training_seconds",
         )
-        summaries = [
-            {key: row.get(key) for key in summary_fields}
-            for row in stored_rows
-        ]
+        summaries = [{key: row.get(key) for key in summary_fields} for row in stored_rows]
         print(json.dumps(summaries, indent=2))
     else:
         generate_report(stored_rows, args.output)

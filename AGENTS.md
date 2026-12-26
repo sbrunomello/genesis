@@ -8,3 +8,6 @@
 - Run `python -m pytest`, `ruff check .`, and `mypy` before proposing changes. Format with `ruff format`.
 - Avoid adding a dependency where the standard library already meets the need. Do not add empty roadmap modules or claim emergent behavior from a predefined protocol.
 - Results and checkpoints are generated artifacts and should stay out of Git.
+- Keep Goal 02 data sources and generated corpus manifests traceable; project-authored starter data is CC0-1.0 and must not be represented as an external corpus.
+- Genesis LM inference must run with inference mode and must not mutate the shared base model. Individual memories remain owner-scoped in SQLite; memory retrieval does not constitute neural learning.
+- Preserve the E01 channel boundary: receivers may only observe authorized channel messages.
