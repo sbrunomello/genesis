@@ -73,11 +73,14 @@ Use `lm-train --resume` to continue the optimizer/checkpoint state. The `--devic
 
 ## Goal 03: cognitive evolution experiments
 
-E03A compares a frozen baseline, sequential neural updates, limited replay, exact external memory, and a hybrid lookup group on bounded procedural relation tasks (`linear_shift`, `scaled_shift`, and `xor_shift`). E03B compares silent, random-message, useful-message, and oracle conditions in a partially observed resource world. Protocols and fallback policies are predefined; these experiments do not establish emergence. Each E03A/E03B run writes JSON results and a hashed manifest under ignored `results/evidence/goal-03/`.
+E03A compares a frozen baseline, sequential neural updates, bounded replay, exact external memory, and a hybrid lookup/fallback on procedural relation tasks. E03B runs learned silent/autonomous policies plus fixed-reference, paired message-content, and oracle controls through SharedWorld. The old standalone E03B remains available as `e03b-legacy`. The tasks and rewards are explicit; these experiments do not establish emergence. Each run writes JSON results and a hashed manifest under ignored `results/evidence/goal-03/`.
 
 ```powershell
 .\.venv\Scripts\python.exe -m genesis.e03_cli e03a --seed 17 --phases 4 --facts-per-phase 8 --updates-per-phase 80
-.\.venv\Scripts\python.exe -m genesis.e03_cli e03b --seed 29 --agents 4 --condition useful --steps 4 --persist results/e03b-view.json
+.\.venv\Scripts\python.exe -m genesis.e03_cli e03b --seed 29 --condition learned_autonomous --steps 24
+.\.venv\Scripts\python.exe -m genesis.e03_cli e03b --seed 29 --condition content_randomized --steps 24
+.\.venv\Scripts\python.exe -m genesis.e03_cli e03b-legacy --seed 29 --agents 4 --condition useful --steps 4 --persist results/e03b-view.json
+.\.venv\Scripts\python.exe -m genesis.e03_cli e03a --seed 17 --replay-capacity 12
 .\.venv\Scripts\python.exe -m genesis.e03_cli world --seed 29 --agents 4 --steps 10 --output results/world.json
 .\.venv\Scripts\python.exe -m genesis.e03_cli resume results/world.json --steps 10 --output results/world-resumed.json
 .\.venv\Scripts\python.exe -m genesis.e03_cli view results/world-resumed.json
