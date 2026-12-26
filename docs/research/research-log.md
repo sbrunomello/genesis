@@ -12,6 +12,8 @@
 
 **Validation and interface.** The project suite passed 32 tests; `ruff check .` and `mypy` passed. Final E03 runs were produced against commit `fc2a784` with clean-worktree manifests under ignored `results/evidence/goal-03/`. A genuine Windows screenshot of the Tk viewer was captured through CUA at approximately 2026-12-26 04:53 UTC after advancing to agent-0's authorized location message. At step 0 the memory was absent; after the message event was revealed, the same fact appeared in the selected agent's profile. The screenshot is present in the conversation capture; this environment did not provide a supported way to export those bytes into the local evidence folder. The persisted run JSON is available locally for inspection.
 
+**Checkpoint preservation correction.** Follow-up review found E01's lower-level save function still replaced an existing same-path checkpoint. It now publishes through a unique temporary file and atomic hard link, which fails if the target exists. A regression test verifies the previous bytes remain unchanged. Final local validation passed 33 tests, Ruff, and MyPy.
+
 ## 2026-12-26 — Goal 02 validation and evidence audit
 
 **Question and plan.** Test whether a small model trained from random weights improves held-out next-token prediction on a selected, project-authored corpus; factual competence was not assumed. The experiment uses a deterministic document split, an untrained-model comparison, a smoothed-unigram baseline, and separate knowledge probes. A small development profile and a hardware-measured research profile were recorded. No convergence or quality threshold was an acceptance condition.

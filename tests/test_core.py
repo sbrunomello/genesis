@@ -134,6 +134,17 @@ def test_checkpoint_round_trip(tmp_path) -> None:
     )
 
 
+def test_checkpoint_save_refuses_to_replace_an_existing_run(tmp_path) -> None:
+    sender = Sender(4, 4, 8)
+    receiver = Receiver(4, 4, 8)
+    path = tmp_path / "run.pt"
+    save_checkpoint(path, sender, receiver, {"stimuli": 4, "symbols": 4, "hidden_size": 8})
+    previous = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        save_checkpoint(path, sender, receiver, {"stimuli": 4, "symbols": 4, "hidden_size": 8})
+    assert path.read_bytes() == previous
+
+
 def test_mutual_information_bounds() -> None:
     identity = np.eye(4, dtype=np.int64) * 25
     assert _mutual_information(identity) == pytest.approx(2.0)

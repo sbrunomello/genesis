@@ -1,5 +1,7 @@
 """Versioned state-dict checkpoint support for the learned pair."""
 
+import os
+import uuid
 from pathlib import Path
 
 import torch
@@ -11,15 +13,21 @@ def save_checkpoint(
     path: Path, sender: Sender, receiver: Receiver, metadata: dict[str, object]
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "format_version": 1,
-            "sender": sender.state_dict(),
-            "receiver": receiver.state_dict(),
-            "metadata": metadata,
-        },
-        path,
-    )
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        torch.save(
+            {
+                "format_version": 1,
+                "sender": sender.state_dict(),
+                "receiver": receiver.state_dict(),
+                "metadata": metadata,
+            },
+            temporary,
+        )
+        # Creating a hard link publishes atomically and fails if a same-name run exists.
+        os.link(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load_checkpoint(
