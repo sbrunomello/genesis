@@ -6,19 +6,19 @@ Research instrument for controlled experiments on next-token learning, small-mod
 
 ## Model
 
-Decoder-only causal Transformer in PyTorch, initialized from random weights. Initial checkpoint configuration: vocabulary 320, width 32, 4 attention heads, 2 layers, context length 64, feed-forward width 64, dropout 0.1; 29,440 trainable parameters. Tokenizer: Genesis byte-level BPE trained from the training split.
+Decoder-only causal Transformer in PyTorch, initialized from random weights. Initial checkpoint configuration: vocabulary 320, width 32, 4 attention heads, 2 layers, context length 64, feed-forward width 64, dropout 0.1; 29,440 trainable parameters. Tokenizer: Genesis byte-level BPE trained from the training split, with reserved pad/BOS/EOS/UNK IDs.
 
 ## Training data and process
 
-Twenty short original English educational documents authored for Genesis and marked CC0-1.0. Four complete documents are held out by a deterministic seed; tokenizer merges are trained on the training documents. One reported run used seed 17, AdamW, 100 steps, batch size 8 and 51,200 processed tokens on CPU. No pretrained model weights or commercial model inference are used.
+Twenty short original English educational documents authored for Genesis and marked CC0-1.0. A deterministic document split produced 14 train, 3 validation and 3 test documents; tokenizer merges are trained on train only. One reported run used seed 17, AdamW, 100 steps, batch size 8 and 51,200 processed tokens on CPU. No pretrained model weights or commercial model inference are used.
 
 ## Observed limits
 
-The held-out split contains only 332 tokens. A smoothed train unigram baseline had lower validation loss than the trained neural model. Generated strings contained malformed UTF-8 replacement characters and fragments. Exact expected-term accuracy on four held-out factual probes was 0/4. These results do not support reliable language, factuality, paraphrase, or reasoning claims. GPU behavior was not measured because the installed PyTorch wheel is CPU-only.
+The test split contains only 239 tokens. A smoothed train unigram baseline had lower test loss than the trained neural model on both CPU (4.495 versus 6.143) and RTX 3050 CUDA (4.495 versus 6.081). Generated strings contained malformed UTF-8 replacement characters and fragments. Exact expected-term accuracy on three test-set factual probes was 0/3 on both devices. These results do not support reliable language, factuality, paraphrase, or reasoning claims. The CPU process peak working set was 277.8 MiB; the CUDA process peak was 1,255.6 MiB including Python and PyTorch runtime overhead. CUDA allocator peak was 21.0 MiB during training.
 
 ## Individual memory
 
-The base checkpoint is shared read-only during generation. Persistent memory is stored separately by individual ID and inserted into temporary prompt context. Retrieval and context insertion do not update model parameters. The model's ability to use retrieved content was poor and is not established by successful database retrieval.
+The base checkpoint is shared read-only during generation. Persistent memory is stored separately by individual ID and inserted into temporary prompt context. Retrieval and context insertion do not update model parameters. In E02-Memory, each owner retrieved its fact after a separate-process reopen (2/2), each fact appeared in its owner's input context (2/2), and the model generated neither exact fact with or without memory (0/2 in each condition).
 
 ## Reproducibility
 

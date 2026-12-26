@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import platform
 import sys
@@ -32,6 +33,48 @@ class ModelConfig:
             raise ValueError("layers, context length, and feedforward width must be positive")
         if not 0 <= self.dropout < 1:
             raise ValueError("dropout must be in [0, 1)")
+
+
+def process_memory_metrics() -> dict[str, int | None]:
+    """Report Windows process working set using the standard-library Win32 binding."""
+    if sys.platform != "win32":
+        return {"process_peak_working_set_bytes": None, "process_working_set_bytes": None}
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("page_fault_count", ctypes.c_ulong),
+            ("peak_working_set_size", ctypes.c_size_t),
+            ("working_set_size", ctypes.c_size_t),
+            ("quota_peak_paged_pool_usage", ctypes.c_size_t),
+            ("quota_paged_pool_usage", ctypes.c_size_t),
+            ("quota_peak_non_paged_pool_usage", ctypes.c_size_t),
+            ("quota_non_paged_pool_usage", ctypes.c_size_t),
+            ("pagefile_usage", ctypes.c_size_t),
+            ("peak_pagefile_usage", ctypes.c_size_t),
+        ]
+
+    counters = ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    windows_dlls = getattr(ctypes, "windll")  # noqa: B009 -- present only on Windows.
+    kernel32 = windows_dlls.kernel32
+    psapi = windows_dlls.psapi
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    psapi.GetProcessMemoryInfo.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(ProcessMemoryCounters),
+        ctypes.c_ulong,
+    )
+    psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+    succeeded = psapi.GetProcessMemoryInfo(
+        kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb
+    )
+    if not succeeded:
+        return {"process_peak_working_set_bytes": None, "process_working_set_bytes": None}
+    return {
+        "process_peak_working_set_bytes": int(counters.peak_working_set_size),
+        "process_working_set_bytes": int(counters.working_set_size),
+    }
 
 
 class CausalBlock(nn.Module):
@@ -132,6 +175,10 @@ def save_lm_checkpoint(
             "optimizer": optimizer.state_dict(),
             "step": step,
             "metadata": metadata,
+            "cpu_rng_state": torch.get_rng_state().tolist(),
+            "cuda_rng_states": [state.tolist() for state in torch.cuda.get_rng_state_all()]
+            if torch.cuda.is_available()
+            else [],
         },
         temporary,
     )
@@ -139,7 +186,10 @@ def save_lm_checkpoint(
 
 
 def load_lm_checkpoint(
-    path: Path, device: torch.device, optimizer: torch.optim.Optimizer | None = None
+    path: Path,
+    device: torch.device,
+    optimizer: torch.optim.Optimizer | None = None,
+    restore_rng: bool = False,
 ) -> tuple[GenesisLM, int, dict[str, Any]]:
     payload = torch.load(path, map_location=device, weights_only=True)
     if payload.get("format_version") != 1:
@@ -148,6 +198,12 @@ def load_lm_checkpoint(
     model.load_state_dict(payload["model"])
     if optimizer is not None:
         optimizer.load_state_dict(payload["optimizer"])
+    if restore_rng:
+        torch.set_rng_state(torch.tensor(payload["cpu_rng_state"], dtype=torch.uint8))
+        if device.type == "cuda" and payload["cuda_rng_states"]:
+            torch.cuda.set_rng_state_all(
+                [torch.tensor(state, dtype=torch.uint8) for state in payload["cuda_rng_states"]]
+            )
     return model, int(payload["step"]), payload["metadata"]
 
 
@@ -164,21 +220,32 @@ def train_lm(
     log_path: Path,
     resume: bool = False,
     experiment_metadata: dict[str, Any] | None = None,
-) -> dict[str, float | int]:
+) -> dict[str, float | int | None]:
     if steps < 1 or batch_size < 1 or learning_rate <= 0:
         raise ValueError("steps, batch size, and learning rate must be positive")
     context = model.config.context_length
     if len(train_ids) <= context or len(validation_ids) <= context:
         raise ValueError("train and validation sequences must exceed context length")
+    torch.manual_seed(seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     start_step = 0
+    prior_metadata: dict[str, Any] = {}
     if resume and checkpoint.exists():
-        model, start_step, _ = load_lm_checkpoint(checkpoint, device, optimizer)
+        loaded_model, start_step, prior_metadata = load_lm_checkpoint(
+            checkpoint, device, optimizer, restore_rng=True
+        )
+        if loaded_model.config != model.config:
+            raise ValueError("checkpoint model configuration does not match the requested model")
+        model.load_state_dict(loaded_model.state_dict())
     model.to(device)
     train = torch.tensor(train_ids, dtype=torch.long, device=device)
     validation = torch.tensor(validation_ids, dtype=torch.long, device=device)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
 
     def batch(source: torch.Tensor, batch_seed: int) -> tuple[torch.Tensor, torch.Tensor]:
         rng = torch.Generator(device="cpu").manual_seed(batch_seed)
@@ -223,6 +290,12 @@ def train_lm(
                     "seed": seed,
                     "device": str(device),
                     "steps_this_invocation": steps,
+                    "total_steps": step,
+                    "tokens_processed": int(prior_metadata.get("tokens_processed", 0))
+                    + (step - start_step) * batch_size * context,
+                    "training_seconds": float(prior_metadata.get("training_seconds", 0.0))
+                    + time.perf_counter()
+                    - started,
                     "torch_version": str(torch.__version__),
                     "python_version": sys.version,
                     "platform": platform.platform(),
@@ -231,12 +304,19 @@ def train_lm(
                 },
             )
     elapsed = time.perf_counter() - started
-    result: dict[str, float | int] = {
+    tokens_this_run = steps * batch_size * context
+    result: dict[str, float | int | None] = {
         "training_loss": last_loss,
         "training_seconds": elapsed,
-        "tokens_processed": steps * batch_size * context,
-        "tokens_per_second": steps * batch_size * context / elapsed,
+        "tokens_processed": tokens_this_run,
+        "tokens_per_second": tokens_this_run / elapsed,
     }
+    total_tokens_processed = int(prior_metadata.get("tokens_processed", 0)) + tokens_this_run
+    total_training_seconds = float(prior_metadata.get("training_seconds", 0.0)) + elapsed
+    result.update(process_memory_metrics())
+    result["cuda_peak_allocated_bytes"] = (
+        int(torch.cuda.max_memory_allocated(device)) if device.type == "cuda" else None
+    )
     save_lm_checkpoint(
         checkpoint,
         model,
@@ -250,7 +330,13 @@ def train_lm(
             "platform": platform.platform(),
             "model_config": asdict(model.config),
             **(experiment_metadata or {}),
-            **result,
+            "total_steps": start_step + steps,
+            "tokens_processed": total_tokens_processed,
+            "training_seconds": total_training_seconds,
+            "latest_invocation_training_seconds": elapsed,
+            "process_peak_working_set_bytes": result["process_peak_working_set_bytes"],
+            "process_working_set_bytes": result["process_working_set_bytes"],
+            "cuda_peak_allocated_bytes": result["cuda_peak_allocated_bytes"],
         },
     )
     return result

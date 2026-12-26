@@ -48,10 +48,15 @@ The bundled starter texts were authored for this experiment and are marked CC0-1
 
 ```powershell
 .\.venv\Scripts\python.exe -m genesis.cli prepare-data
+# For researcher-curated inputs, use JSONL with complete provenance:
+# .\.venv\Scripts\python.exe -m genesis.cli prepare-data --input corpus.jsonl --output results/datasets/imported
 .\.venv\Scripts\python.exe -m genesis.cli train-tokenizer --vocab-size 320
 .\.venv\Scripts\python.exe -m genesis.cli lm-inspect --profile smoke --vocab-size 320
 .\.venv\Scripts\python.exe -m genesis.cli lm-train --steps 100 --batch-size 8 --seed 17 --device cpu
 .\.venv\Scripts\python.exe -m genesis.cli lm-evaluate results/checkpoints/genesis-lm.pt
+.\.venv\Scripts\python.exe -m genesis.cli lm-train --checkpoint results/checkpoints/genesis-lm-cuda.pt --log results/e02-training-cuda.jsonl --steps 100 --batch-size 8 --seed 17 --device cuda
+.\.venv\Scripts\python.exe -m genesis.cli lm-evaluate results/checkpoints/genesis-lm-cuda.pt --device cuda
+.\.venv\Scripts\python.exe -m genesis.cli e02-memory --seed 29
 .\.venv\Scripts\python.exe -m genesis.cli lm-generate results/checkpoints/genesis-lm.pt --prompt "A triangle has" --tokens 20
 .\.venv\Scripts\python.exe -m genesis.cli individual create --name Ada
 .\.venv\Scripts\python.exe -m genesis.cli individual list
@@ -61,6 +66,8 @@ The bundled starter texts were authored for this experiment and are marked CC0-1
 ```
 
 Use `lm-train --resume` to continue the optimizer/checkpoint state. The `--device cuda` option fails clearly when CUDA is unavailable. See [Genesis LM architecture](docs/architecture/genesis-lm.md), [E02 protocol](docs/experiments/E02.md), and the [dataset card](docs/datasets/starter.md).
+
+Experiment artifacts are archived under `results/evidence/goal-<NN>/<experiment>/<run-id>/` with `scripts/archive_experiment.py`. See the [evidence policy](docs/evidence-policy.md) and [Goal 01 recovery index](docs/goal-01-evidence.md). `lm-evaluate` also exports an SVG loss plot from measured values.
 
 ## E01 model and task
 

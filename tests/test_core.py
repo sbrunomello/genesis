@@ -8,12 +8,27 @@ import pytest
 import torch
 
 from genesis.checkpoint import load_checkpoint, save_checkpoint
+from genesis.cli import _write_e02_loss_plot
 from genesis.config import ExperimentConfig, load_config
 from genesis.experiment import _mutual_information, resolve_device, run_seed, seed_everything
 from genesis.neural import Receiver, Sender
 from genesis.report import generate_report
 from genesis.telemetry import persist, read_results
 from genesis.world import one_hot, sample_stimuli
+
+
+def test_e02_plot_is_vector_and_contains_measured_metric_values(tmp_path: Path) -> None:
+    plot = tmp_path / "loss.svg"
+    _write_e02_loss_plot(
+        {"random_test_loss": 22.2, "trained_test_loss": 6.1, "unigram_test_loss": 4.5},
+        plot,
+    )
+
+    svg = plot.read_text(encoding="utf-8")
+    assert '<svg xmlns="http://www.w3.org/2000/svg"' in svg
+    assert "22.200" in svg
+    assert "6.100" in svg
+    assert "4.500" in svg
 
 
 def test_environment_reproducibility_and_observation_shape() -> None:

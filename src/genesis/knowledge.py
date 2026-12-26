@@ -18,6 +18,9 @@ class Document:
     source: str = "Genesis original experimental content"
     license: str = "CC0-1.0; created for this project"
     version: str = "1"
+    source_url: str | None = None
+    obtained_utc: str = "project-authored"
+    redistribution: str = "original project content; redistributable under CC0-1.0"
 
 
 STARTER_DOCUMENTS = (
@@ -143,50 +146,134 @@ def normalize_documents(documents: list[Document]) -> list[Document]:
                 document.source,
                 document.license,
                 document.version,
+                document.source_url,
+                document.obtained_utc,
+                document.redistribution,
             )
         )
     return result
 
 
+def load_documents_jsonl(path: Path) -> list[Document]:
+    """Import JSONL records only when text and source/licensing provenance are explicit."""
+    documents: list[Document] = []
+    required = {
+        "document_id",
+        "category",
+        "text",
+        "source",
+        "license",
+        "version",
+        "obtained_utc",
+        "redistribution",
+    }
+    allowed = required | {"source_url"}
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid JSON on line {line_number} of {path}") from error
+        if not isinstance(payload, dict):
+            raise ValueError(f"document on line {line_number} must be a JSON object")
+        missing = required - payload.keys()
+        unknown = payload.keys() - allowed
+        if missing or unknown:
+            raise ValueError(
+                f"invalid provenance on line {line_number}; "
+                f"missing={sorted(missing)}, unknown={sorted(unknown)}"
+            )
+        string_fields = required - {"text"}
+        if any(
+            not isinstance(payload[key], str) or not payload[key].strip() for key in string_fields
+        ):
+            raise ValueError(
+                f"source and licensing fields must be non-empty strings on line {line_number}"
+            )
+        if not isinstance(payload["text"], str) or not payload["text"].strip():
+            raise ValueError(f"text must be a non-empty string on line {line_number}")
+        source_url = payload.get("source_url")
+        if source_url is not None and not isinstance(source_url, str):
+            raise ValueError(f"source_url must be a string or null on line {line_number}")
+        documents.append(
+            Document(
+                payload["document_id"],
+                payload["category"],
+                payload["text"],
+                payload["source"],
+                payload["license"],
+                payload["version"],
+                source_url,
+                payload["obtained_utc"],
+                payload["redistribution"],
+            )
+        )
+    if not documents:
+        raise ValueError(f"no documents found in {path}")
+    return normalize_documents(documents)
+
+
 def split_documents(
-    documents: list[Document], seed: int = 17, validation_fraction: float = 0.2
+    documents: list[Document],
+    seed: int = 17,
+    validation_fraction: float = 0.15,
+    test_fraction: float = 0.15,
 ) -> dict[str, list[Document]]:
-    if not 0 < validation_fraction < 1 or len(documents) < 2:
-        raise ValueError("need at least two documents and a validation fraction in (0, 1)")
+    if (
+        not 0 < validation_fraction < 1
+        or not 0 < test_fraction < 1
+        or validation_fraction + test_fraction >= 1
+        or len(documents) < 3
+    ):
+        raise ValueError("need at least three documents and valid validation/test fractions")
     unique = normalize_documents(documents)
-    if len(unique) < 2:
-        raise ValueError("need at least two unique documents")
+    if len(unique) < 3:
+        raise ValueError("need at least three unique documents")
     shuffled = list(unique)
     random.Random(seed).shuffle(shuffled)
-    validation_count = min(len(shuffled) - 1, max(1, round(len(shuffled) * validation_fraction)))
+    validation_count = max(1, round(len(shuffled) * validation_fraction))
+    test_count = max(1, round(len(shuffled) * test_fraction))
+    while validation_count + test_count >= len(shuffled):
+        if validation_count >= test_count and validation_count > 1:
+            validation_count -= 1
+        elif test_count > 1:
+            test_count -= 1
+        else:
+            raise ValueError("not enough unique documents for train/validation/test splits")
     validation = shuffled[:validation_count]
-    validation_ids = {item.document_id for item in validation}
+    test = shuffled[validation_count : validation_count + test_count]
+    excluded_ids = {item.document_id for item in validation + test}
     return {
         "validation": validation,
-        "train": [item for item in shuffled if item.document_id not in validation_ids],
+        "test": test,
+        "train": [item for item in shuffled if item.document_id not in excluded_ids],
     }
 
 
-def write_dataset(directory: Path, documents: list[Document], seed: int = 17) -> dict[str, object]:
+def write_dataset(
+    directory: Path,
+    documents: list[Document],
+    seed: int = 17,
+    dataset_id: str = "genesis-starter-1",
+) -> dict[str, object]:
     splits = split_documents(documents, seed)
     directory.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, object] = {
-        "dataset_id": "genesis-starter-1",
+        "dataset_id": dataset_id,
         "seed": seed,
         "source_records": [
             {
                 "document_id": item.document_id,
                 "category": item.category,
                 "source": item.source,
-                "url": None,
+                "url": item.source_url,
                 "license": item.license,
                 "version": item.version,
-                "obtained_utc": "project-authored",
+                "obtained_utc": item.obtained_utc,
                 "sha256": hashlib.sha256(item.text.encode()).hexdigest(),
                 "processing": "NFKC normalization, whitespace trim, exact case-insensitive deduplication",  # noqa: E501 -- corpus text is intentionally kept as a complete sentence.
-                "redistribution": "original project content; redistributable under CC0-1.0",
+                "redistribution": item.redistribution,
             }
-            for item in normalize_documents(documents)
+            for item in documents
         ],
         "splits": {name: [item.document_id for item in items] for name, items in splits.items()},
     }
@@ -203,6 +290,9 @@ def write_dataset(directory: Path, documents: list[Document], seed: int = 17) ->
                         "source": item.source,
                         "license": item.license,
                         "version": item.version,
+                        "source_url": item.source_url,
+                        "obtained_utc": item.obtained_utc,
+                        "redistribution": item.redistribution,
                     },
                     ensure_ascii=False,
                 )
