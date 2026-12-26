@@ -50,6 +50,7 @@ The bundled starter texts were authored for this experiment and are marked CC0-1
 .\.venv\Scripts\python.exe -m genesis.cli prepare-data
 # For researcher-curated inputs, use JSONL with complete provenance:
 # .\.venv\Scripts\python.exe -m genesis.cli prepare-data --input corpus.jsonl --output results/datasets/imported
+# A separate experimental knowledge JSONL can be imported with --knowledge-input.
 .\.venv\Scripts\python.exe -m genesis.cli train-tokenizer --vocab-size 320
 .\.venv\Scripts\python.exe -m genesis.cli lm-inspect --profile smoke --vocab-size 320
 .\.venv\Scripts\python.exe -m genesis.cli lm-inspect --profile research --vocab-size 320 --device cuda

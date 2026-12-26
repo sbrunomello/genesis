@@ -18,6 +18,7 @@ from genesis.individual import IndividualStore
 from genesis.knowledge import (
     Document,
     load_documents_jsonl,
+    load_knowledge_probes_jsonl,
     normalize_documents,
     split_documents,
     write_dataset,
@@ -36,6 +37,20 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
     evaluation_plot = tmp_path / "evaluation.svg"
     report = tmp_path / "e02-report.html"
     commands = [
+        [
+            sys.executable,
+            "-m",
+            "genesis.cli",
+            "lm-inspect",
+            "--profile",
+            "research",
+            "--vocab-size",
+            "260",
+            "--device",
+            "cpu",
+            "--batch-size",
+            "2",
+        ],
         [sys.executable, "-m", "genesis.cli", "prepare-data", "--output", str(dataset)],
         [
             sys.executable,
@@ -120,11 +135,20 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
         subprocess.run(command, check=True, capture_output=True, text=True) for command in commands
     ]
     assert checkpoint.exists()
+    assert json.loads(results[0].stdout)["parameters"] == 5_265_152
     assert evaluation_json.exists() and evaluation_plot.exists() and report.exists()
     assert "E02 · Foundational Language and Knowledge Acquisition" in report.read_text(
         encoding="utf-8"
     )
     assert results[-1].stdout.startswith("A")
+    knowledge_path = dataset / "knowledge-test.jsonl"
+    knowledge_cases = load_knowledge_probes_jsonl(knowledge_path)
+    manifest = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
+    train_text = (dataset / "train.jsonl").read_text(encoding="utf-8")
+    heldout_ids = set(manifest["splits"]["test"])
+    assert len(knowledge_cases) == 3
+    assert all(probe.source_document_id in heldout_ids for probe in knowledge_cases)
+    assert all(probe.direct_question not in train_text for probe in knowledge_cases)
 
 
 def test_bpe_round_trip_unicode_and_persistence(tmp_path) -> None:

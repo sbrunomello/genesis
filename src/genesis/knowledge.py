@@ -23,6 +23,22 @@ class Document:
     redistribution: str = "original project content; redistributable under CC0-1.0"
 
 
+@dataclass(frozen=True, slots=True)
+class KnowledgeProbe:
+    probe_id: str
+    source_document_id: str
+    category: str
+    direct_question: str
+    rephrased_question: str
+    expected_term: str
+    source: str = "Genesis original experimental knowledge probe"
+    license: str = "CC0-1.0; created for this project"
+    version: str = "1"
+    source_url: str | None = None
+    obtained_utc: str = "project-authored"
+    redistribution: str = "original project content; redistributable under CC0-1.0"
+
+
 STARTER_DOCUMENTS = (
     Document(
         "language-01",
@@ -127,6 +143,34 @@ STARTER_DOCUMENTS = (
 )
 
 
+STARTER_KNOWLEDGE_PROBES = (
+    KnowledgeProbe(
+        "moon-reflection",
+        "nature-02",
+        "nature",
+        "What reflects sunlight? Answer:",
+        "Which celestial body reflects light from the Sun? Answer:",
+        "moon",
+    ),
+    KnowledgeProbe(
+        "cup-capacity",
+        "objects-01",
+        "objects",
+        "What can a cup hold? Answer:",
+        "Which kind of material can fit inside a cup? Answer:",
+        "liquid",
+    ),
+    KnowledgeProbe(
+        "water-vapor-cooling",
+        "science-01",
+        "science",
+        "What happens to water vapor when cooled? Answer:",
+        "When cooled, what does water vapor become? Answer:",
+        "condensation",
+    ),
+)
+
+
 def normalize_documents(documents: list[Document]) -> list[Document]:
     result: list[Document] = []
     seen: set[str] = set()
@@ -212,6 +256,69 @@ def load_documents_jsonl(path: Path) -> list[Document]:
     return normalize_documents(documents)
 
 
+def load_knowledge_probes_jsonl(path: Path) -> list[KnowledgeProbe]:
+    """Load a separate, provenance-bearing experimental knowledge evaluation corpus."""
+    required = {
+        "probe_id",
+        "source_document_id",
+        "category",
+        "direct_question",
+        "rephrased_question",
+        "expected_term",
+        "source",
+        "license",
+        "version",
+        "obtained_utc",
+        "redistribution",
+    }
+    allowed = required | {"source_url"}
+    probes: list[KnowledgeProbe] = []
+    seen_ids: set[str] = set()
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid JSON on line {line_number} of {path}") from error
+        if not isinstance(payload, dict):
+            raise ValueError(f"knowledge probe on line {line_number} must be a JSON object")
+        missing, unknown = required - payload.keys(), payload.keys() - allowed
+        if missing or unknown:
+            raise ValueError(
+                f"invalid knowledge-probe provenance on line {line_number}; "
+                f"missing={sorted(missing)}, unknown={sorted(unknown)}"
+            )
+        if any(not isinstance(payload[key], str) or not payload[key].strip() for key in required):
+            raise ValueError(
+                f"knowledge-probe fields must be non-empty strings on line {line_number}"
+            )
+        source_url = payload.get("source_url")
+        if source_url is not None and not isinstance(source_url, str):
+            raise ValueError(f"source_url must be a string or null on line {line_number}")
+        probe_id = payload["probe_id"]
+        if probe_id in seen_ids:
+            raise ValueError(f"duplicate knowledge probe ID on line {line_number}: {probe_id}")
+        seen_ids.add(probe_id)
+        probes.append(
+            KnowledgeProbe(
+                probe_id,
+                payload["source_document_id"],
+                payload["category"],
+                payload["direct_question"],
+                payload["rephrased_question"],
+                payload["expected_term"],
+                payload["source"],
+                payload["license"],
+                payload["version"],
+                source_url,
+                payload["obtained_utc"],
+                payload["redistribution"],
+            )
+        )
+    if not probes:
+        raise ValueError(f"no knowledge probes found in {path}")
+    return probes
+
+
 def split_documents(
     documents: list[Document],
     seed: int = 17,
@@ -253,11 +360,18 @@ def write_dataset(
     directory: Path,
     documents: list[Document],
     seed: int = 17,
-    dataset_id: str = "genesis-starter-1",
+    dataset_id: str = "genesis-starter-2",
+    knowledge_probes: tuple[KnowledgeProbe, ...] | list[KnowledgeProbe] = (),
 ) -> dict[str, object]:
     splits = split_documents(documents, seed)
+    test_ids = {item.document_id for item in splits["test"]}
+    if any(probe.source_document_id not in test_ids for probe in knowledge_probes):
+        raise ValueError(
+            "every experimental knowledge probe must reference a held-out test document"
+        )
     directory.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, object] = {
+        "manifest_version": 2,
         "dataset_id": dataset_id,
         "seed": seed,
         "source_records": [
@@ -276,6 +390,36 @@ def write_dataset(
             for item in documents
         ],
         "splits": {name: [item.document_id for item in items] for name, items in splits.items()},
+        "corpora": {
+            "linguistic": "train.jsonl, validation.jsonl, and test.jsonl; only train.jsonl is tokenized for optimization.",  # noqa: E501
+            "experimental_knowledge": {
+                "file": "knowledge-test.jsonl",
+                "probe_ids": [probe.probe_id for probe in knowledge_probes],
+                "sha256": hashlib.sha256(
+                    "".join(
+                        json.dumps(
+                            {
+                                "probe_id": probe.probe_id,
+                                "source_document_id": probe.source_document_id,
+                                "category": probe.category,
+                                "direct_question": probe.direct_question,
+                                "rephrased_question": probe.rephrased_question,
+                                "expected_term": probe.expected_term,
+                                "source": probe.source,
+                                "license": probe.license,
+                                "version": probe.version,
+                                "source_url": probe.source_url,
+                                "obtained_utc": probe.obtained_utc,
+                                "redistribution": probe.redistribution,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                        for probe in knowledge_probes
+                    ).encode("utf-8")
+                ).hexdigest(),
+            },
+        },
     }
     for name, items in splits.items():
         (directory / f"{name}.jsonl").write_text(
@@ -301,6 +445,31 @@ def write_dataset(
             ),
             encoding="utf-8",
         )
+    knowledge_path = directory / "knowledge-test.jsonl"
+    knowledge_path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "probe_id": probe.probe_id,
+                    "source_document_id": probe.source_document_id,
+                    "category": probe.category,
+                    "direct_question": probe.direct_question,
+                    "rephrased_question": probe.rephrased_question,
+                    "expected_term": probe.expected_term,
+                    "source": probe.source,
+                    "license": probe.license,
+                    "version": probe.version,
+                    "source_url": probe.source_url,
+                    "obtained_utc": probe.obtained_utc,
+                    "redistribution": probe.redistribution,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+            for probe in knowledge_probes
+        ),
+        encoding="utf-8",
+    )
     (directory / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
     )

@@ -10,11 +10,11 @@ Decoder-only causal Transformer in PyTorch, initialized from random weights. Ini
 
 ## Training data and process
 
-Twenty short original English educational documents authored for Genesis and marked CC0-1.0. A deterministic document split produced 14 train, 3 validation and 3 test documents; tokenizer merges are trained on train only. One reported run used seed 17, AdamW, 100 steps, batch size 8 and 51,200 processed tokens on CPU. No pretrained model weights or commercial model inference are used.
+Twenty short original English educational documents authored for Genesis and marked CC0-1.0. A deterministic document split produced 14 train, 3 validation and 3 test documents; tokenizer merges are trained on train only. Three separately stored CC0 experimental knowledge probes reference held-out source documents and are excluded from the language-model training cache. One development-profile run used seed 17, AdamW, 100 steps, batch size 8 and 51,200 processed tokens on CPU. No pretrained model weights or commercial model inference are used.
 
 ## Observed limits
 
-The test split contains only 239 tokens. A smoothed train unigram baseline had lower test loss than the trained neural model on both CPU (4.495 versus 6.143) and RTX 3050 CUDA (4.495 versus 6.081). Generated strings contained malformed UTF-8 replacement characters and fragments. Exact expected-term accuracy on three test-set factual probes was 0/3 on both devices. These results do not support reliable language, factuality, paraphrase, or reasoning claims. The final CPU process peak working set was 277.4 MiB; the CUDA process peak was 1,255.6 MiB including Python and PyTorch runtime overhead. CUDA allocator peak was 21.0 MiB during training.
+The test split contains only 239 tokens. A smoothed train unigram baseline had lower test loss than the trained neural model on both CPU (4.495 versus 6.143) and RTX 3050 CUDA (4.495 versus 6.081). Generated strings contained malformed UTF-8 replacement characters and fragments. Exact expected-term accuracy was 0/3 for direct questions and 0/3 for rephrased questions on both devices. These results do not support reliable language, factuality, paraphrase, or reasoning claims. The final CPU process peak working set was 277.4 MiB; the CUDA process peak was 1,255.6 MiB including Python and PyTorch runtime overhead. CUDA allocator peak was 21.0 MiB during training.
 
 ## Individual memory
 

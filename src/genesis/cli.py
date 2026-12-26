@@ -29,7 +29,13 @@ from genesis.cognition import (
 from genesis.config import ExperimentConfig, load_config
 from genesis.experiment import GroupResult, evaluate_pair, resolve_device, run_seed, seed_everything
 from genesis.individual import IndividualStore
-from genesis.knowledge import STARTER_DOCUMENTS, load_documents_jsonl, write_dataset
+from genesis.knowledge import (
+    STARTER_DOCUMENTS,
+    STARTER_KNOWLEDGE_PROBES,
+    load_documents_jsonl,
+    load_knowledge_probes_jsonl,
+    write_dataset,
+)
 from genesis.report import generate_lm_report, generate_report
 from genesis.telemetry import persist, read_results
 from genesis.tokenizer import ByteBPE, cache_tokenized_splits, load_tokenized_split
@@ -160,6 +166,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     data.add_argument("--output", type=Path, default=Path("results/datasets/starter"))
     data.add_argument("--input", type=Path, help="import JSONL documents with explicit provenance")
+    data.add_argument(
+        "--knowledge-input", type=Path, help="import a separate JSONL knowledge-test corpus"
+    )
     data.add_argument("--dataset-id", help="versioned ID for an imported corpus")
     tok = commands.add_parser(
         "train-tokenizer", help="train a byte BPE tokenizer on training documents"
@@ -275,12 +284,26 @@ def main() -> None:
         documents = (
             load_documents_jsonl(args.input) if args.input is not None else list(STARTER_DOCUMENTS)
         )
+        knowledge_probes = (
+            load_knowledge_probes_jsonl(args.knowledge_input)
+            if args.knowledge_input is not None
+            else list(STARTER_KNOWLEDGE_PROBES)
+            if args.input is None
+            else []
+        )
         dataset_id = args.dataset_id or (
             f"import-{hashlib.sha256(args.input.read_bytes()).hexdigest()[:12]}"
             if args.input is not None
-            else "genesis-starter-1"
+            else "genesis-starter-2"
         )
-        print(json.dumps(write_dataset(args.output, documents, dataset_id=dataset_id), indent=2))
+        print(
+            json.dumps(
+                write_dataset(
+                    args.output, documents, dataset_id=dataset_id, knowledge_probes=knowledge_probes
+                ),
+                indent=2,
+            )
+        )
         return
     if args.command == "train-tokenizer":
         training_rows = [
@@ -473,121 +496,35 @@ def main() -> None:
         trained_sample = trained.generate(
             prompt, 16, 0.8, 20, torch.Generator(device=device).manual_seed(21)
         )
-        fact_probe_by_document = {
-            "language-01": (
-                "What is a seed used for? Answer:",
-                "What purpose can a seed serve? Answer:",
-                "experiment",
-            ),
-            "math-01": (
-                "How many sides does a triangle have? Answer:",
-                "State the number of edges on a triangle. Answer:",
-                "three",
-            ),
-            "logic-01": (
-                "How many sides does a square have? Answer:",
-                "Give the side count of a square. Answer:",
-                "four",
-            ),
-            "science-01": (
-                "What happens to water vapor when cooled? Answer:",
-                "When cooled, what does water vapor become? Answer:",
-                "condensation",
-            ),
-            "nature-01": (
-                "What can plant roots absorb? Answer:",
-                "Name something roots take in from soil. Answer:",
-                "water",
-            ),
-            "objects-01": (
-                "What can a cup hold? Answer:",
-                "Which kind of material can fit inside a cup? Answer:",
-                "liquid",
-            ),
-            "relations-01": (
-                "What is a wheel part of? Answer:",
-                "Name an object that has a wheel as one of its parts. Answer:",
-                "bicycle",
-            ),
-            "cause-01": (
-                "What can make a dry path wet? Answer:",
-                "Name a cause that could wet a dry path. Answer:",
-                "rain",
-            ),
-            "dialogue-01": (
-                "What blocks light? Answer:",
-                "What kind of thing can stop light from passing? Answer:",
-                "object",
-            ),
-            "reason-01": (
-                "How many blocks are there? Answer:",
-                "Give the total count of blocks. Answer:",
-                "five",
-            ),
-            "language-02": (
-                "What does an explanation propose? Answer:",
-                "What does an explanation offer about a question? Answer:",
-                "why",
-            ),
-            "math-02": (
-                "Is six even? Answer:",
-                "Classify the number six as even or odd. Answer:",
-                "even",
-            ),
-            "logic-02": (
-                "What does a whale breathe? Answer:",
-                "Which substance does a whale take in to breathe? Answer:",
-                "air",
-            ),
-            "science-02": (
-                "What helps describe variation? Answer:",
-                "What can be used to characterize variation? Answer:",
-                "measurements",
-            ),
-            "nature-02": (
-                "What reflects sunlight? Answer:",
-                "Which celestial body reflects light from the Sun? Answer:",
-                "moon",
-            ),
-            "objects-02": (
-                "What does a ruler measure? Answer:",
-                "What quantity can you find with a ruler? Answer:",
-                "length",
-            ),
-            "relations-02": (
-                "What can a seed grow into? Answer:",
-                "Name a living thing that can develop from a seed. Answer:",
-                "plant",
-            ),
-            "cause-02": (
-                "Does a wet path prove rain occurred? Answer:",
-                "Can a wet path alone establish that rain fell? Answer:",
-                "not",
-            ),
-            "dialogue-02": (
-                "What does a ruler measure? Answer:",
-                "Which property can a ruler help determine? Answer:",
-                "length",
-            ),
-            "reason-02": (
-                "How many green balls remain? Answer:",
-                "Count the green balls left. Answer:",
-                "three",
-            ),
-        }
+        knowledge_path = args.dataset / "knowledge-test.jsonl"
+        knowledge_cases = [
+            json.loads(line)
+            for line in knowledge_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        test_document_ids = {doc["document_id"] for doc in test_docs}
+        if not knowledge_cases:
+            raise ValueError("the experimental knowledge corpus is empty")
+        if any(case["source_document_id"] not in test_document_ids for case in knowledge_cases):
+            raise ValueError("knowledge probes must reference documents in the held-out test split")
         fact_probes = [
-            (formulation, question, expected)
-            for doc in test_docs
-            for formulation, question in zip(
-                ("direct", "rephrased"),
-                fact_probe_by_document[doc["document_id"]][:2],
-                strict=True,
+            (
+                case["probe_id"],
+                case["source_document_id"],
+                case["category"],
+                formulation,
+                question,
+                case["expected_term"],
             )
-            for expected in (fact_probe_by_document[doc["document_id"]][2],)
+            for case in knowledge_cases
+            for formulation, question in (
+                ("direct", case["direct_question"]),
+                ("rephrased", case["rephrased_question"]),
+            )
         ]
         fact_results: list[dict[str, str | bool]] = []
         fact_generation_seconds: list[float] = []
-        for formulation, fact_question, expected in fact_probes:
+        for probe_id, document_id, category, formulation, fact_question, expected in fact_probes:
             probe = torch.tensor([tokenizer.encode(fact_question)], dtype=torch.long, device=device)
             generation_started = time.perf_counter()
             sample = trained.generate(
@@ -599,6 +536,9 @@ def main() -> None:
             answer = tokenizer.decode(sample[0, probe.shape[1] :].tolist())
             fact_results.append(
                 {
+                    "probe_id": probe_id,
+                    "source_document_id": document_id,
+                    "category": category,
                     "formulation": formulation,
                     "question": fact_question,
                     "expected_term": expected,
@@ -624,6 +564,7 @@ def main() -> None:
             "parameters": parameter_count(trained),
             "vocab_size": tokenizer.vocab_size,
             "test_documents": [doc["document_id"] for doc in test_docs],
+            "knowledge_probe_ids": [case["probe_id"] for case in knowledge_cases],
             "test_tokens": sequence.numel(),
             "generation_config": {"temperature": 0.8, "top_k": 20, "fact_probe_tokens": 28},
             "random_test_loss": random_loss,
@@ -646,13 +587,13 @@ def main() -> None:
                 for item in fact_results
                 if item["formulation"] == "direct"
             )
-            / len(test_docs),
+            / len(knowledge_cases),
             "rephrased_fact_exact_term_accuracy": sum(
                 bool(item["exact_term_present"])
                 for item in fact_results
                 if item["formulation"] == "rephrased"
             )
-            / len(test_docs),
+            / len(knowledge_cases),
             "generation_tokens_per_probe": 28,
             "mean_fact_probe_generation_latency_seconds": sum(fact_generation_seconds)
             / len(fact_generation_seconds),
