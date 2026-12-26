@@ -194,52 +194,108 @@ def run_e03b(
     locations = [f"node-{index}" for index in range(agents)]
     target = locations[rng.randrange(agents)]
     memories = [IndividualMemory(f"agent-{index}") for index in range(agents)]
+    positions = list(locations)
+    energy = [10 for _ in range(agents)]
     events: list[dict[str, Any]] = [{"step": 0, "type": "resource_placed", "location": target}]
-    # Each agent receives only its own observation. The oracle is an explicit positive control.
+    discoverer = locations.index(target)
+    # Only an agent physically at the resource can perceive it in the non-oracle conditions.
     for index, memory in enumerate(memories):
-        if index == 0 or condition == "oracle":
+        if index == discoverer or condition == "oracle":
             memory.observe(Observation("sensor:local", "resource", "located_at", target))
             events.append(
                 {"step": 0, "type": "observation", "agent": memory.owner_id, "location": target}
             )
     if condition in {"useful", "random"}:
-        for sender_index, receiver in enumerate(memories[1:], start=1):
+        for receiver_index, receiver in enumerate(memories):
+            if receiver_index == discoverer:
+                continue
             if condition == "useful":
                 item = Observation("discovery", "resource", "located_at", target)
-                receiver.receive(item, memories[0].owner_id)
+                receiver.receive(item, memories[discoverer].owner_id)
                 events.append(
                     {
                         "step": 0,
                         "type": "message",
-                        "sender": memories[0].owner_id,
+                        "sender": memories[discoverer].owner_id,
                         "receiver": receiver.owner_id,
                         "content": "resource location",
                     }
                 )
             else:
-                decoy = locations[(locations.index(target) + sender_index) % len(locations)]
+                decoys = [location for location in locations if location != target]
+                decoy = rng.choice(decoys)
                 receiver.receive(
                     Observation("random-control", "resource", "located_at", decoy),
-                    memories[0].owner_id,
+                    memories[discoverer].owner_id,
                 )
                 events.append(
                     {
                         "step": 0,
                         "type": "message",
-                        "sender": memories[0].owner_id,
+                        "sender": memories[discoverer].owner_id,
                         "receiver": receiver.owner_id,
                         "content": "random location",
                     }
                 )
+        energy[discoverer] -= agents - 1
     collected_agents: set[str] = set()
+    resource_capacity = max(1, agents // 2)
+    remaining_resource = resource_capacity
     for step in range(1, steps + 1):
+        proposals: list[tuple[IndividualMemory, str | None, bool]] = []
         for memory in memories:
             belief = memory.query("resource", "located_at")
-            location = belief if belief else locations[(step + int(memory.owner_id[-1])) % agents]
-            success = (
-                location == target and bool(belief) and memory.owner_id not in collected_agents
+            agent_index = int(memory.owner_id.removeprefix("agent-"))
+            destination = belief if belief else None
+            if destination and positions[agent_index] != destination and energy[agent_index] > 0:
+                current_index = locations.index(positions[agent_index])
+                target_index = locations.index(destination)
+                delta = (target_index - current_index) % agents
+                direction = 1 if delta <= agents // 2 else -1
+                next_location = locations[(current_index + direction) % agents]
+                positions[agent_index] = next_location
+                energy[agent_index] -= 1
+                events.append(
+                    {
+                        "step": step,
+                        "type": "action",
+                        "agent": memory.owner_id,
+                        "action": "move",
+                        "location": next_location,
+                        "success": False,
+                        "energy": energy[agent_index],
+                    }
+                )
+                continue
+            if not destination and energy[agent_index] > 0:
+                next_location = locations[(locations.index(positions[agent_index]) + 1) % agents]
+                positions[agent_index] = next_location
+                energy[agent_index] -= 1
+                events.append(
+                    {
+                        "step": step,
+                        "type": "action",
+                        "agent": memory.owner_id,
+                        "action": "explore",
+                        "location": next_location,
+                        "success": False,
+                        "energy": energy[agent_index],
+                    }
+                )
+                continue
+            can_collect = (
+                bool(destination)
+                and positions[agent_index] == target
+                and memory.owner_id not in collected_agents
             )
+            proposals.append((memory, destination, can_collect))
+        # Resolve simultaneous collection proposals in stable identity order.
+        for memory, destination, can_collect in proposals:
+            agent_index = int(memory.owner_id.removeprefix("agent-"))
+            success = can_collect and remaining_resource > 0 and energy[agent_index] >= 2
             if success:
+                remaining_resource -= 1
+                energy[agent_index] -= 2
                 collected_agents.add(memory.owner_id)
             events.append(
                 {
@@ -247,9 +303,11 @@ def run_e03b(
                     "type": "action",
                     "agent": memory.owner_id,
                     "action": "collect" if success else "explore",
-                    "location": location,
+                    "location": positions[agent_index],
                     "success": success,
-                    "energy": max(0, 10 - step),
+                    "energy": energy[agent_index],
+                    "resource_remaining": remaining_resource,
+                    "belief": destination,
                 }
             )
     result = {
@@ -259,6 +317,8 @@ def run_e03b(
         "steps": steps,
         "collective_success": int(bool(collected_agents)),
         "resource_collected": len(collected_agents),
+        "resource_remaining": remaining_resource,
+        "energy_remaining": dict(zip((item.owner_id for item in memories), energy, strict=True)),
         "message_count": sum(event["type"] == "message" for event in events),
         "shared_knowledge_owners": sum(
             memory.query("resource", "located_at") == target for memory in memories
@@ -274,6 +334,11 @@ def run_e03b(
         "steps": steps,
         "map_nodes": locations,
         "resource_count": 1,
+        "resource_units": resource_capacity,
+        "initial_energy_per_agent": 10,
+        "move_cost": 1,
+        "collect_cost": 2,
+        "message_cost": 1,
         "communication_authorized": condition in {"useful", "random"},
     }
     artifact = _write_run("goal-03", "e03b", seed, config, result, started)

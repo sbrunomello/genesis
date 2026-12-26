@@ -32,15 +32,19 @@ def test_e03a_is_bounded_and_records_distinct_control_groups(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "condition,expected", [("silent", 1), ("random", 1), ("useful", 4), ("oracle", 4)]
+    "condition,expected", [("silent", 1), ("random", 1), ("useful", 2), ("oracle", 2)]
 )
 def test_e03b_communication_intervention_changes_shared_access(
     tmp_path, monkeypatch, condition, expected
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    result = run_e03b(seed=5, agents=4, condition=condition, steps=2)
+    result = run_e03b(seed=5, agents=4, condition=condition, steps=4)
     assert result["resource_collected"] == expected
     assert result["emergence_claim"] is False
+    assert all(value >= 0 for value in result["energy_remaining"].values())
+    assert result["resource_remaining"] == 2 - expected
+    expected_owners = 4 if condition in {"useful", "oracle"} else 1
+    assert result["shared_knowledge_owners"] == expected_owners
 
 
 def test_e03b_persistence_refuses_overwrite(tmp_path, monkeypatch) -> None:
