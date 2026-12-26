@@ -7,6 +7,7 @@ import json
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
+from typing import Any
 
 from genesis.experiments_goal03 import run_e03a, run_e03b
 
@@ -59,11 +60,26 @@ def _view(path: Path) -> None:
     frame.pack(fill="both", expand=True, padx=16, pady=12)
     canvas = tk.Canvas(frame, bg="#101827", height=260, highlightthickness=0)
     canvas.pack(fill="x")
-    feed = tk.Listbox(frame, height=13, font=("Consolas", 10))
-    feed.pack(fill="both", expand=True, pady=(10, 0))
+    inspection = ttk.Panedwindow(frame, orient="horizontal")
+    inspection.pack(fill="both", expand=True, pady=(10, 0))
+    event_panel = ttk.Frame(inspection)
+    profile_panel = ttk.Frame(inspection)
+    inspection.add(event_panel, weight=3)
+    inspection.add(profile_panel, weight=2)
+    feed = tk.Listbox(event_panel, height=12, font=("Consolas", 9))
+    feed.pack(fill="both", expand=True)
+    ttk.Label(profile_panel, text="Individual profile").pack(anchor="w")
+    agent_ids = [f"agent-{index}" for index in range(int(result["agents"]))]
+    selected_agent = tk.StringVar(value=agent_ids[0])
+    chooser = ttk.Combobox(
+        profile_panel, textvariable=selected_agent, values=agent_ids, state="readonly", width=15
+    )
+    chooser.pack(anchor="w", pady=(3, 6))
+    detail = tk.Text(profile_panel, height=11, width=34, state="disabled", font=("Consolas", 9))
+    detail.pack(fill="both", expand=True)
     status = ttk.Label(root, text="Step 0")
     status.pack(anchor="w", padx=16, pady=(0, 12))
-    cursor = {"value": 0, "step": 0}
+    cursor: dict[str, Any] = {"value": 0, "step": 0, "playing": False}
 
     def render() -> None:
         canvas.delete("all")
@@ -86,10 +102,40 @@ def _view(path: Path) -> None:
         for item in visible[-80:]:
             summary = json.dumps(item, ensure_ascii=False, sort_keys=True)
             feed.insert(tk.END, summary)
+        agent_id = selected_agent.get()
+        individual: dict[str, Any] = next(
+            (row for row in result.get("individuals", []) if row.get("id") == agent_id), {}
+        )
+        history = [
+            event
+            for event in visible
+            if agent_id in {event.get("agent"), event.get("sender"), event.get("receiver")}
+        ]
+        detail.configure(state="normal")
+        detail.delete("1.0", tk.END)
+        detail.insert(
+            tk.END, f"ID: {agent_id}\nPosition: {individual.get('position', 'not recorded')}\n"
+        )
+        detail.insert(
+            tk.END, f"Virtual energy: {individual.get('energy', 'not recorded')}\n\nMemories\n"
+        )
+        memories = individual.get("memories", [])
+        for memory in memories:
+            detail.insert(
+                tk.END, f"{memory.get('subject')} {memory.get('relation')} {memory.get('value')}\n"
+            )
+        detail.insert(tk.END, "\nRecent experiences\n")
+        for event in history[-12:]:
+            detail.insert(tk.END, json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+        detail.configure(state="disabled")
+        resource_capacity = int(result.get("resource_collected", 0)) + int(
+            result.get("resource_remaining", 0)
+        )
         status.config(
             text=(
                 f"Step {cursor['step']} · {cursor['value']} events · "
-                f"{result['message_count']} messages"
+                f"{result['message_count']} messages · "
+                f"collected {result['resource_collected']}/{resource_capacity}"
             )
         )
 
@@ -101,20 +147,38 @@ def _view(path: Path) -> None:
             return True
         return False
 
+    chooser.bind("<<ComboboxSelected>>", lambda _event: render())
     controls = ttk.Frame(root)
     controls.pack(anchor="w", padx=16, pady=(0, 12))
     ttk.Button(controls, text="Advance one event", command=advance).pack(side="left")
-    ttk.Button(controls, text="Play recorded run", command=lambda: _play(root, advance)).pack(
-        side="left", padx=8
-    )
+    speed = tk.StringVar(value="1x")
+    ttk.Combobox(
+        controls,
+        textvariable=speed,
+        values=("0.25x", "0.5x", "1x", "2x", "4x"),
+        state="readonly",
+        width=7,
+    ).pack(side="left", padx=8)
+
+    def play_next() -> None:
+        if cursor["playing"] and advance():
+            interval = {"0.25x": 2000, "0.5x": 1000, "1x": 700, "2x": 350, "4x": 175}[speed.get()]
+            root.after(interval, play_next)
+        else:
+            cursor["playing"] = False
+
+    def start() -> None:
+        if not cursor["playing"]:
+            cursor["playing"] = True
+            play_next()
+
+    def pause() -> None:
+        cursor["playing"] = False
+
+    ttk.Button(controls, text="Start", command=start).pack(side="left")
+    ttk.Button(controls, text="Pause", command=pause).pack(side="left", padx=8)
     render()
     root.mainloop()
-
-
-def _play(root: tk.Tk, advance: object) -> None:
-    callback = advance
-    if callable(callback) and callback():
-        root.after(700, lambda: _play(root, callback))
 
 
 if __name__ == "__main__":

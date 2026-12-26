@@ -9,6 +9,7 @@ import random
 import subprocess
 import time
 import uuid
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -323,6 +324,15 @@ def run_e03b(
         "shared_knowledge_owners": sum(
             memory.query("resource", "located_at") == target for memory in memories
         ),
+        "individuals": [
+            {
+                "id": memory.owner_id,
+                "position": positions[index],
+                "energy": energy[index],
+                "memories": [asdict(item) for item in memory.episodes],
+            }
+            for index, memory in enumerate(memories)
+        ],
         "events": events,
         "policy_classification": "predefined lookup plus fixed explore fallback",
         "emergence_claim": False,

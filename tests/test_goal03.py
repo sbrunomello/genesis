@@ -45,6 +45,10 @@ def test_e03b_communication_intervention_changes_shared_access(
     assert result["resource_remaining"] == 2 - expected
     expected_owners = 4 if condition in {"useful", "oracle"} else 1
     assert result["shared_knowledge_owners"] == expected_owners
+    assert len(result["individuals"]) == 4
+    assert all(
+        "memories" in individual and "energy" in individual for individual in result["individuals"]
+    )
 
 
 def test_e03b_persistence_refuses_overwrite(tmp_path, monkeypatch) -> None:
