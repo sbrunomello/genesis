@@ -10,19 +10,27 @@ import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import torch
 
 from genesis import __version__
 from genesis.checkpoint import load_checkpoint
-from genesis.cognition import GenesisLM, ModelConfig, load_lm_checkpoint, parameter_count, train_lm
+from genesis.cognition import (
+    MODEL_PROFILES,
+    GenesisLM,
+    load_lm_checkpoint,
+    model_config_for_profile,
+    parameter_count,
+    process_memory_metrics,
+    train_lm,
+)
 from genesis.config import ExperimentConfig, load_config
 from genesis.experiment import GroupResult, evaluate_pair, resolve_device, run_seed, seed_everything
 from genesis.individual import IndividualStore
 from genesis.knowledge import STARTER_DOCUMENTS, load_documents_jsonl, write_dataset
-from genesis.report import generate_report
+from genesis.report import generate_lm_report, generate_report
 from genesis.telemetry import persist, read_results
 from genesis.tokenizer import ByteBPE, cache_tokenized_splits, load_tokenized_split
 
@@ -162,7 +170,9 @@ def _parser() -> argparse.ArgumentParser:
     tok.add_argument("--cache-dir", type=Path, default=Path("results/datasets/tokenized"))
     inspect = commands.add_parser("lm-inspect", help="inspect a Genesis LM configuration")
     inspect.add_argument("--vocab-size", type=int, default=320)
-    inspect.add_argument("--profile", choices=("smoke", "development", "research"), default="smoke")
+    inspect.add_argument("--profile", choices=tuple(MODEL_PROFILES), default="smoke")
+    inspect.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    inspect.add_argument("--batch-size", type=int, default=8)
     train = commands.add_parser("lm-train", help="pretrain Genesis LM from random weights")
     train.add_argument("--dataset", type=Path, default=Path("results/datasets/starter"))
     train.add_argument("--tokenizer", type=Path, default=Path("results/tokenizer.json"))
@@ -173,6 +183,14 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--batch-size", type=int, default=8)
     train.add_argument("--seed", type=int, default=17)
     train.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    train.add_argument("--profile", choices=tuple(MODEL_PROFILES), default="development")
+    train.add_argument("--learning-rate", type=float, default=0.001)
+    train.add_argument("--width", type=int)
+    train.add_argument("--heads", type=int)
+    train.add_argument("--layers", type=int)
+    train.add_argument("--context-length", type=int)
+    train.add_argument("--feedforward-width", type=int)
+    train.add_argument("--dropout", type=float, default=0.1)
     train.add_argument("--resume", action="store_true")
     generate = commands.add_parser("lm-generate", help="generate text from a Genesis LM checkpoint")
     generate.add_argument("checkpoint", type=Path)
@@ -189,6 +207,13 @@ def _parser() -> argparse.ArgumentParser:
     evaluation.add_argument("--tokenizer", type=Path, default=Path("results/tokenizer.json"))
     evaluation.add_argument("--cache-dir", type=Path, default=Path("results/datasets/tokenized"))
     evaluation.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    evaluation.add_argument("--output", type=Path, default=Path("results/e02-evaluation.json"))
+    evaluation.add_argument("--plot", type=Path, default=Path("results/e02-test-loss.svg"))
+    lm_report = commands.add_parser("lm-report", help="render a standalone E02 HTML report")
+    lm_report.add_argument("--evaluation", type=Path, default=Path("results/e02-evaluation.json"))
+    lm_report.add_argument("--training-log", type=Path, default=Path("results/e02-training.jsonl"))
+    lm_report.add_argument("--memory-results", type=Path)
+    lm_report.add_argument("--output", type=Path, default=Path("results/e02-report.html"))
     people = commands.add_parser(
         "individual", help="create/list individuals or manage private memories"
     )
@@ -277,30 +302,52 @@ def main() -> None:
         )
         return
     if args.command == "lm-inspect":
-        profiles = {
-            "smoke": (16, 1, 1, 32, 32),
-            "development": (64, 4, 2, 128, 128),
-            "research": (128, 4, 4, 256, 512),
-        }
-        width, heads, layers, context, inner = profiles[args.profile]
-        model = GenesisLM(ModelConfig(args.vocab_size, width, heads, layers, context, inner))
+        if args.device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but unavailable in this PyTorch environment")
+        if args.batch_size < 1:
+            raise ValueError("batch size must be positive")
+        lm_config = model_config_for_profile(args.vocab_size, args.profile)
+        device = torch.device(args.device)
+        model = GenesisLM(lm_config).to(device)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        sample = (
+            torch.arange(args.batch_size * lm_config.context_length, device=device).reshape(
+                args.batch_size, lm_config.context_length
+            )
+            % lm_config.vocab_size
+        )
+        targets = torch.roll(sample, shifts=-1, dims=1)
+        logits = model(sample)
+        loss = torch.nn.functional.cross_entropy(
+            logits.reshape(-1, lm_config.vocab_size), targets.reshape(-1)
+        )
+        cast(Any, loss).backward()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         print(
             json.dumps(
                 {
                     "profile": args.profile,
-                    "config": model.config.__dict__
-                    if hasattr(model.config, "__dict__")
-                    else {
-                        "vocab_size": args.vocab_size,
-                        "width": width,
-                        "heads": heads,
-                        "layers": layers,
-                        "context_length": context,
-                        "feedforward_width": inner,
-                        "dropout": 0.1,
+                    "config": {
+                        "vocab_size": lm_config.vocab_size,
+                        "width": lm_config.width,
+                        "heads": lm_config.heads,
+                        "layers": lm_config.layers,
+                        "context_length": lm_config.context_length,
+                        "feedforward_width": lm_config.feedforward_width,
+                        "dropout": lm_config.dropout,
                     },
                     "parameters": parameter_count(model),
-                    "device": "uninitialized CPU",
+                    "device": str(device),
+                    "batch_size": args.batch_size,
+                    "synthetic_step_loss": float(loss.detach().cpu()),
+                    "training_step_peak_cuda_allocated_bytes": (
+                        int(torch.cuda.max_memory_allocated(device))
+                        if device.type == "cuda"
+                        else None
+                    ),
+                    **process_memory_metrics(),
                 },
                 indent=2,
             )
@@ -310,16 +357,25 @@ def main() -> None:
         if args.device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA requested but unavailable in this PyTorch environment")
         tokenizer = ByteBPE.load(args.tokenizer)
-        profile = ModelConfig(tokenizer.vocab_size, 32, 4, 2, 64, 64, 0.1)
+        lm_config = model_config_for_profile(
+            tokenizer.vocab_size,
+            args.profile,
+            width=args.width,
+            heads=args.heads,
+            layers=args.layers,
+            context_length=args.context_length,
+            feedforward_width=args.feedforward_width,
+            dropout=args.dropout,
+        )
         seed_everything(args.seed)
-        model = GenesisLM(profile)
+        model = GenesisLM(lm_config)
         result = train_lm(
             model,
             load_tokenized_split(args.dataset, tokenizer, args.cache_dir, "train"),
             load_tokenized_split(args.dataset, tokenizer, args.cache_dir, "validation"),
             args.steps,
             args.batch_size,
-            0.001,
+            args.learning_rate,
             args.seed,
             torch.device(args.device),
             args.checkpoint,
@@ -330,6 +386,8 @@ def main() -> None:
                     (args.dataset / "manifest.json").read_bytes()
                 ).hexdigest(),
                 "tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
+                "profile": args.profile,
+                "learning_rate": args.learning_rate,
             },
         )
         print(
@@ -416,31 +474,120 @@ def main() -> None:
             prompt, 16, 0.8, 20, torch.Generator(device=device).manual_seed(21)
         )
         fact_probe_by_document = {
-            "language-01": ("What is a seed used for? Answer:", "experiment"),
-            "math-01": ("How many sides does a triangle have? Answer:", "three"),
-            "logic-01": ("How many sides does a square have? Answer:", "four"),
-            "science-01": ("What happens to water vapor when cooled? Answer:", "condensation"),
-            "nature-01": ("What can plant roots absorb? Answer:", "water"),
-            "objects-01": ("What can a cup hold? Answer:", "liquid"),
-            "relations-01": ("What is a wheel part of? Answer:", "bicycle"),
-            "cause-01": ("What can make a dry path wet? Answer:", "rain"),
-            "dialogue-01": ("What blocks light? Answer:", "object"),
-            "reason-01": ("How many blocks are there? Answer:", "five"),
-            "language-02": ("What does an explanation propose? Answer:", "why"),
-            "math-02": ("Is six even? Answer:", "even"),
-            "logic-02": ("What does a whale breathe? Answer:", "air"),
-            "science-02": ("What helps describe variation? Answer:", "measurements"),
-            "nature-02": ("What reflects sunlight? Answer:", "moon"),
-            "objects-02": ("What does a ruler measure? Answer:", "length"),
-            "relations-02": ("What can a seed grow into? Answer:", "plant"),
-            "cause-02": ("Does a wet path prove rain occurred? Answer:", "not"),
-            "dialogue-02": ("What does a ruler measure? Answer:", "length"),
-            "reason-02": ("How many green balls remain? Answer:", "three"),
+            "language-01": (
+                "What is a seed used for? Answer:",
+                "What purpose can a seed serve? Answer:",
+                "experiment",
+            ),
+            "math-01": (
+                "How many sides does a triangle have? Answer:",
+                "State the number of edges on a triangle. Answer:",
+                "three",
+            ),
+            "logic-01": (
+                "How many sides does a square have? Answer:",
+                "Give the side count of a square. Answer:",
+                "four",
+            ),
+            "science-01": (
+                "What happens to water vapor when cooled? Answer:",
+                "When cooled, what does water vapor become? Answer:",
+                "condensation",
+            ),
+            "nature-01": (
+                "What can plant roots absorb? Answer:",
+                "Name something roots take in from soil. Answer:",
+                "water",
+            ),
+            "objects-01": (
+                "What can a cup hold? Answer:",
+                "Which kind of material can fit inside a cup? Answer:",
+                "liquid",
+            ),
+            "relations-01": (
+                "What is a wheel part of? Answer:",
+                "Name an object that has a wheel as one of its parts. Answer:",
+                "bicycle",
+            ),
+            "cause-01": (
+                "What can make a dry path wet? Answer:",
+                "Name a cause that could wet a dry path. Answer:",
+                "rain",
+            ),
+            "dialogue-01": (
+                "What blocks light? Answer:",
+                "What kind of thing can stop light from passing? Answer:",
+                "object",
+            ),
+            "reason-01": (
+                "How many blocks are there? Answer:",
+                "Give the total count of blocks. Answer:",
+                "five",
+            ),
+            "language-02": (
+                "What does an explanation propose? Answer:",
+                "What does an explanation offer about a question? Answer:",
+                "why",
+            ),
+            "math-02": (
+                "Is six even? Answer:",
+                "Classify the number six as even or odd. Answer:",
+                "even",
+            ),
+            "logic-02": (
+                "What does a whale breathe? Answer:",
+                "Which substance does a whale take in to breathe? Answer:",
+                "air",
+            ),
+            "science-02": (
+                "What helps describe variation? Answer:",
+                "What can be used to characterize variation? Answer:",
+                "measurements",
+            ),
+            "nature-02": (
+                "What reflects sunlight? Answer:",
+                "Which celestial body reflects light from the Sun? Answer:",
+                "moon",
+            ),
+            "objects-02": (
+                "What does a ruler measure? Answer:",
+                "What quantity can you find with a ruler? Answer:",
+                "length",
+            ),
+            "relations-02": (
+                "What can a seed grow into? Answer:",
+                "Name a living thing that can develop from a seed. Answer:",
+                "plant",
+            ),
+            "cause-02": (
+                "Does a wet path prove rain occurred? Answer:",
+                "Can a wet path alone establish that rain fell? Answer:",
+                "not",
+            ),
+            "dialogue-02": (
+                "What does a ruler measure? Answer:",
+                "Which property can a ruler help determine? Answer:",
+                "length",
+            ),
+            "reason-02": (
+                "How many green balls remain? Answer:",
+                "Count the green balls left. Answer:",
+                "three",
+            ),
         }
-        fact_probes = [fact_probe_by_document[doc["document_id"]] for doc in test_docs]
+        fact_probes = [
+            (formulation, question, expected)
+            for doc in test_docs
+            for formulation, question in zip(
+                ("direct", "rephrased"),
+                fact_probe_by_document[doc["document_id"]][:2],
+                strict=True,
+            )
+            for expected in (fact_probe_by_document[doc["document_id"]][2],)
+        ]
         fact_results: list[dict[str, str | bool]] = []
         fact_generation_seconds: list[float] = []
-        for fact_question, expected in fact_probes:
+        for formulation, fact_question, expected in fact_probes:
             probe = torch.tensor([tokenizer.encode(fact_question)], dtype=torch.long, device=device)
             generation_started = time.perf_counter()
             sample = trained.generate(
@@ -452,6 +599,7 @@ def main() -> None:
             answer = tokenizer.decode(sample[0, probe.shape[1] :].tolist())
             fact_results.append(
                 {
+                    "formulation": formulation,
                     "question": fact_question,
                     "expected_term": expected,
                     "generated_answer": answer,
@@ -493,6 +641,18 @@ def main() -> None:
                 bool(item["exact_term_present"]) for item in fact_results
             )
             / len(fact_results),
+            "direct_fact_exact_term_accuracy": sum(
+                bool(item["exact_term_present"])
+                for item in fact_results
+                if item["formulation"] == "direct"
+            )
+            / len(test_docs),
+            "rephrased_fact_exact_term_accuracy": sum(
+                bool(item["exact_term_present"])
+                for item in fact_results
+                if item["formulation"] == "rephrased"
+            )
+            / len(test_docs),
             "generation_tokens_per_probe": 28,
             "mean_fact_probe_generation_latency_seconds": sum(fact_generation_seconds)
             / len(fact_generation_seconds),
@@ -501,11 +661,25 @@ def main() -> None:
                 int(torch.cuda.max_memory_allocated(device)) if device.type == "cuda" else None
             ),
         }
-        Path("results/e02-evaluation.json").write_text(
-            json.dumps(record, indent=2), encoding="utf-8"
-        )
-        _write_e02_loss_plot(record, Path("results/e02-test-loss.svg"))
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        _write_e02_loss_plot(record, args.plot)
         print(json.dumps(record, indent=2))
+        return
+    if args.command == "lm-report":
+        evaluation_record = json.loads(args.evaluation.read_text(encoding="utf-8"))
+        training_rows = [
+            json.loads(line)
+            for line in args.training_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        memory_results = (
+            json.loads(args.memory_results.read_text(encoding="utf-8"))
+            if args.memory_results is not None
+            else None
+        )
+        generate_lm_report(evaluation_record, training_rows, args.output, memory_results)
+        print(f"Saved E02 research report to {args.output}")
         return
     if args.command == "individual":
         store = IndividualStore(args.database)

@@ -31,6 +31,10 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
     tokenizer = tmp_path / "tokenizer.json"
     cache = tmp_path / "cache"
     checkpoint = tmp_path / "genesis-lm.pt"
+    training_log = tmp_path / "training.jsonl"
+    evaluation_json = tmp_path / "evaluation.json"
+    evaluation_plot = tmp_path / "evaluation.svg"
+    report = tmp_path / "e02-report.html"
     commands = [
         [sys.executable, "-m", "genesis.cli", "prepare-data", "--output", str(dataset)],
         [
@@ -61,13 +65,42 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
             "--checkpoint",
             str(checkpoint),
             "--log",
-            str(tmp_path / "training.jsonl"),
+            str(training_log),
             "--steps",
             "1",
             "--batch-size",
             "2",
             "--seed",
             "11",
+        ],
+        [
+            sys.executable,
+            "-m",
+            "genesis.cli",
+            "lm-evaluate",
+            str(checkpoint),
+            "--dataset",
+            str(dataset),
+            "--tokenizer",
+            str(tokenizer),
+            "--cache-dir",
+            str(cache),
+            "--output",
+            str(evaluation_json),
+            "--plot",
+            str(evaluation_plot),
+        ],
+        [
+            sys.executable,
+            "-m",
+            "genesis.cli",
+            "lm-report",
+            "--evaluation",
+            str(evaluation_json),
+            "--training-log",
+            str(training_log),
+            "--output",
+            str(report),
         ],
         [
             sys.executable,
@@ -87,6 +120,10 @@ def test_goal02_cli_builds_trains_and_generates(tmp_path) -> None:
         subprocess.run(command, check=True, capture_output=True, text=True) for command in commands
     ]
     assert checkpoint.exists()
+    assert evaluation_json.exists() and evaluation_plot.exists() and report.exists()
+    assert "E02 · Foundational Language and Knowledge Acquisition" in report.read_text(
+        encoding="utf-8"
+    )
     assert results[-1].stdout.startswith("A")
 
 

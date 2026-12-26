@@ -52,8 +52,11 @@ The bundled starter texts were authored for this experiment and are marked CC0-1
 # .\.venv\Scripts\python.exe -m genesis.cli prepare-data --input corpus.jsonl --output results/datasets/imported
 .\.venv\Scripts\python.exe -m genesis.cli train-tokenizer --vocab-size 320
 .\.venv\Scripts\python.exe -m genesis.cli lm-inspect --profile smoke --vocab-size 320
-.\.venv\Scripts\python.exe -m genesis.cli lm-train --steps 100 --batch-size 8 --seed 17 --device cpu
+.\.venv\Scripts\python.exe -m genesis.cli lm-inspect --profile research --vocab-size 320 --device cuda
+.\.venv\Scripts\python.exe -m genesis.cli lm-train --profile research --checkpoint results/checkpoints/genesis-lm-research.pt --log results/e02-research-training.jsonl --steps 100 --batch-size 8 --seed 17 --device cuda
+.\.venv\Scripts\python.exe -m genesis.cli lm-train --profile development --steps 100 --batch-size 8 --seed 17 --device cpu
 .\.venv\Scripts\python.exe -m genesis.cli lm-evaluate results/checkpoints/genesis-lm.pt
+.\.venv\Scripts\python.exe -m genesis.cli lm-report --training-log results/e02-training.jsonl
 .\.venv\Scripts\python.exe -m genesis.cli lm-train --checkpoint results/checkpoints/genesis-lm-cuda.pt --log results/e02-training-cuda.jsonl --steps 100 --batch-size 8 --seed 17 --device cuda
 .\.venv\Scripts\python.exe -m genesis.cli lm-evaluate results/checkpoints/genesis-lm-cuda.pt --device cuda
 .\.venv\Scripts\python.exe -m genesis.cli e02-memory --seed 29

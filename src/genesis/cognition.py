@@ -35,6 +35,39 @@ class ModelConfig:
             raise ValueError("dropout must be in [0, 1)")
 
 
+MODEL_PROFILES: dict[str, tuple[int, int, int, int, int]] = {
+    "smoke": (16, 1, 1, 32, 32),
+    "development": (32, 4, 2, 64, 64),
+    "research": (256, 8, 6, 256, 1152),
+}
+
+
+def model_config_for_profile(
+    vocab_size: int,
+    profile: str,
+    *,
+    width: int | None = None,
+    heads: int | None = None,
+    layers: int | None = None,
+    context_length: int | None = None,
+    feedforward_width: int | None = None,
+    dropout: float = 0.1,
+) -> ModelConfig:
+    """Resolve a validated architecture profile with optional explicit overrides."""
+    if profile not in MODEL_PROFILES:
+        raise ValueError(f"unknown model profile: {profile}")
+    profile_values = MODEL_PROFILES[profile]
+    return ModelConfig(
+        vocab_size=vocab_size,
+        width=width if width is not None else profile_values[0],
+        heads=heads if heads is not None else profile_values[1],
+        layers=layers if layers is not None else profile_values[2],
+        context_length=context_length if context_length is not None else profile_values[3],
+        feedforward_width=feedforward_width if feedforward_width is not None else profile_values[4],
+        dropout=dropout,
+    )
+
+
 def process_memory_metrics() -> dict[str, int | None]:
     """Report Windows process working set using the standard-library Win32 binding."""
     if sys.platform != "win32":

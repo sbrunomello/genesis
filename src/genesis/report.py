@@ -50,7 +50,7 @@ body{{font:16px system-ui;max-width:1000px;margin:3rem auto;padding:0 1rem;color
 table{{border-collapse:collapse;width:100%}}
 td,th{{padding:.65rem;border-bottom:1px solid #ccd1d1;text-align:left}}
 svg{{width:100%;height:340px}}.bar{{fill:#2674a8}}.grid{{stroke:#d5d8dc}}</style>
-<h1>E01 · Emergent communication</h1>
+<h1>E01 Â· Emergent communication</h1>
 <p>Per-seed accuracy; predefined protocol is an ideal reference.</p>
 <table><thead><tr><th>Group</th><th>Seeds</th><th>Mean accuracy</th>
 <th>Sample SD</th><th>95% t interval</th></tr></thead><tbody>{table}</tbody></table>
@@ -115,7 +115,7 @@ data.filter(row=>row.group==='learned_communication').forEach((row,index)=>{{
 }});
 const picker=document.querySelector('#record');
 data.forEach((row,index)=>{{const option=document.createElement('option');option.value=index;
- option.textContent=`${{row.group}} · seed ${{row.seed}}`;picker.append(option);}});
+ option.textContent=`${{row.group}} Â· seed ${{row.seed}}`;picker.append(option);}});
 let page=0;
 function renderDetails(){{
  const row=data[Number(picker.value)],matrix=row.association;
@@ -143,7 +143,7 @@ function renderDetails(){{
  }});
  const first=page*50+1,last=Math.min((page+1)*50,row.episode_trace.length);
  document.querySelector('#page').textContent=
-  ` ${{first}}–${{last}} of ${{row.episode_trace.length}}`;
+  ` ${{first}}â€“${{last}} of ${{row.episode_trace.length}}`;
 }}
 picker.addEventListener('change',()=>{{page=0;renderDetails();}});
 document.querySelector('#previous').addEventListener('click',()=>{{page=Math.max(0,page-1);renderDetails();}});
@@ -152,5 +152,156 @@ document.querySelector('#next').addEventListener('click',()=>{{
 }});
 renderDetails();
 </script></html>""",
+        encoding="utf-8",
+    )
+
+
+def generate_lm_report(
+    evaluation: dict[str, object],
+    training_rows: list[dict[str, object]],
+    output: Path,
+    memory_results: dict[str, object] | None = None,
+) -> None:
+    """Render a standalone E02 report from observed JSON metrics and training logs."""
+    if not training_rows:
+        raise ValueError("training log must contain at least one validation record")
+    series = {
+        "training_loss": [cast(float, row["training_loss"]) for row in training_rows],
+        "validation_loss": [cast(float, row["validation_loss"]) for row in training_rows],
+    }
+    steps = [cast(int, row["step"]) for row in training_rows]
+    min_loss = min(value for values in series.values() for value in values)
+    max_loss = max(value for values in series.values() for value in values)
+    span = max(max_loss - min_loss, 1e-9)
+    left, right, top, bottom = 100, 1120, 100, 610
+    first_step, last_step = steps[0], max(steps[-1], steps[0] + 1)
+    chart_lines: list[str] = []
+    for _name, values, color in (
+        ("Training", series["training_loss"], "#2878b5"),
+        ("Validation", series["validation_loss"], "#d98c2b"),
+    ):
+        points = " ".join(
+            f"{left + (right - left) * (step - first_step) / (last_step - first_step):.1f},"
+            f"{bottom - (bottom - top) * (value - min_loss) / span:.1f}"
+            for step, value in zip(steps, values, strict=True)
+        )
+        chart_lines.append(
+            f'<polyline points="{points}" fill="none" stroke="{color}" stroke-width="5"/>'
+        )
+    training_svg = "".join(chart_lines)
+    training_svg += (
+        '<text x="180" y="700" fill="#2878b5" font-size="28">Training loss</text>'
+        '<text x="440" y="700" fill="#d98c2b" font-size="28">Validation loss</text>'
+        f'<text x="{left}" y="650" font-size="22">Step {first_step}</text>'
+        f'<text x="{right}" y="650" text-anchor="end" font-size="22">Step {steps[-1]}</text>'
+    )
+    loss_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" '
+        'viewBox="0 0 1200 720" role="img" aria-labelledby="curve-title">'
+        '<title id="curve-title">Observed E02 training and validation losses</title>'
+        '<rect width="1200" height="720" fill="white"/>'
+        '<text x="600" y="55" text-anchor="middle" font-size="34" '
+        'font-family="sans-serif">Observed learning curve</text>'
+        '<line x1="100" y1="610" x2="1120" y2="610" stroke="#555" stroke-width="2"/>'
+        '<line x1="100" y1="100" x2="100" y2="610" stroke="#555" stroke-width="2"/>'
+        f'<text x="75" y="110" text-anchor="end" font-size="20">{max_loss:.2f}</text>'
+        f'<text x="75" y="610" text-anchor="end" font-size="20">{min_loss:.2f}</text>'
+        f"{training_svg}</svg>"
+    )
+    scalar_metrics = (
+        "device",
+        "seed",
+        "parameters",
+        "vocab_size",
+        "test_tokens",
+        "tokens_processed",
+        "training_seconds",
+        "process_peak_working_set_bytes",
+        "cuda_peak_allocated_bytes",
+        "random_test_loss",
+        "trained_test_loss",
+        "unigram_test_loss",
+        "heldout_fact_exact_term_accuracy",
+        "mean_fact_probe_generation_latency_seconds",
+    )
+    metrics = "".join(
+        f"<tr><th>{html.escape(key.replace('_', ' '))}</th>"
+        f"<td>{html.escape(str(evaluation.get(key, 'not recorded')))}</td></tr>"
+        for key in scalar_metrics
+    )
+    facts = evaluation.get("heldout_fact_probes", [])
+    if not isinstance(facts, list):
+        raise ValueError("heldout_fact_probes must be a list")
+    fact_rows = "".join(
+        "<tr>"
+        + "".join(
+            f"<td>{html.escape(str(item.get(key, '')))}</td>"
+            for key in (
+                "formulation",
+                "question",
+                "expected_term",
+                "generated_answer",
+                "exact_term_present",
+            )
+        )
+        + "</tr>"
+        for item in facts
+        if isinstance(item, dict)
+    )
+    memory_html = "<p>No E02-Memory result supplied.</p>"
+    if memory_results is not None:
+        conditions = memory_results.get("conditions", [])
+        if not isinstance(conditions, list):
+            raise ValueError("memory conditions must be a list")
+        memory_rows = "".join(
+            "<tr>"
+            + "".join(
+                f"<td>{html.escape(str(item.get(key, '')))}</td>"
+                for key in (
+                    "condition",
+                    "expected_code",
+                    "retrieved_memory_count",
+                    "expected_code_inserted_in_context",
+                    "generated_answer",
+                    "correct_code_generated",
+                )
+            )
+            + "</tr>"
+            for item in conditions
+            if isinstance(item, dict)
+        )
+        memory_html = (
+            f"<p>Individuals after store reopen: "
+            f"{html.escape(str(memory_results.get('individual_count_after_reopen', 'unknown')))}"
+            "</p><table><thead><tr><th>Condition</th><th>Expected code</th>"
+            "<th>Retrieved rows</th><th>Inserted in context</th>"
+            "<th>Generated answer</th><th>Exact output match</th></tr></thead>"
+            f"<tbody>{memory_rows}</tbody></table>"
+        )
+    generated = html.escape(str(evaluation.get("trained_output", "")))
+    random = html.escape(str(evaluation.get("random_output", "")))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width">'
+        "<title>Genesis E02 research report</title>"
+        "<style>body{font:16px system-ui;max-width:1100px;"
+        "margin:2rem auto;padding:0 1rem;color:#17202a}"
+        "table{border-collapse:collapse;width:100%;margin:1rem 0}"
+        "td,th{border-bottom:1px solid #ccd1d1;padding:.55rem;text-align:left;vertical-align:top}"
+        "svg{width:100%;height:auto}code{white-space:pre-wrap}</style>"
+        "<h1>E02 · Foundational Language and Knowledge Acquisition</h1>"
+        "<p>Measurements below come from the supplied evaluation, training, "
+        "and optional memory files. "
+        "The report does not interpret loss reduction as factual competence.</p>"
+        "<h2>Learning curve</h2>"
+        f"{loss_svg}<h2>Run and test metrics</h2><table>{metrics}</table>"
+        f"<h2>Actual generated examples</h2><p>Random: <code>{random}</code></p>"
+        f"<p>Trained: <code>{generated}</code></p>"
+        "<h2>Held-out factual probes</h2><table><thead><tr><th>Formulation</th><th>Question</th>"
+        "<th>Expected term</th><th>Generated answer</th><th>Exact match</th></tr></thead>"
+        f"<tbody>{fact_rows}</tbody></table><h2>E02-Memory</h2>{memory_html}"
+        "<p>See the versioned experiment protocol for corpus scope, controls, and limitations.</p>"
+        "</html>",
         encoding="utf-8",
     )
