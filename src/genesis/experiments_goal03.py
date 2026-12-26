@@ -94,6 +94,11 @@ def _write_run(
     return output
 
 
+def _derive_experiment_seed(seed: int, stream: str) -> int:
+    digest = hashlib.sha256(f"genesis-experiment:{seed}:{stream}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
 def run_e03a(
     seed: int = 17,
     phases: int = 4,
@@ -114,8 +119,7 @@ def run_e03a(
         raise ValueError("seed/phases/facts/updates outside bounded E03A limits")
     started = time.perf_counter()
     cpu_started = time.process_time()
-    random.seed(seed)
-    torch.manual_seed(seed)
+    sample_rng = random.Random(_derive_experiment_seed(seed, "e03a-training-sampling"))
     entity_count = facts_per_phase
     input_count = entity_count + phases
     pair_count = phases * entity_count
@@ -154,9 +158,15 @@ def run_e03a(
         raise ValueError("compositional split needs at least two training facts per relation")
     training_entities = training_entities_by_phase[0]
     held_out_entities = held_out_entities_by_phase[0]
-    sequential = nn.Sequential(nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count))
-    replay_model = nn.Sequential(nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count))
-    frozen = nn.Sequential(nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(_derive_experiment_seed(seed, "e03a-model-initialization"))
+        sequential = nn.Sequential(
+            nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count)
+        )
+        replay_model = nn.Sequential(
+            nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count)
+        )
+        frozen = nn.Sequential(nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count))
     replay_model.load_state_dict(sequential.state_dict())
     frozen.load_state_dict(sequential.state_dict())
     sequential_optimizer = torch.optim.AdamW(sequential.parameters(), lr=0.02)
@@ -177,7 +187,7 @@ def run_e03a(
         seen.extend(new)
         training_started = time.perf_counter()
         for _ in range(updates_per_phase):
-            sample = random.sample(new, batch_size)
+            sample = sample_rng.sample(new, batch_size)
             sequential_optimizer.zero_grad(set_to_none=True)
             loss = nn.functional.cross_entropy(sequential(features[sample]), targets[sample])
             cast(Any, loss).backward()
@@ -186,7 +196,7 @@ def run_e03a(
         phase_replay = (replay + new)[-capacity:]
         replay = phase_replay
         for _ in range(updates_per_phase):
-            sample = random.sample(replay, batch_size)
+            sample = sample_rng.sample(replay, batch_size)
             replay_optimizer.zero_grad(set_to_none=True)
             loss = nn.functional.cross_entropy(replay_model(features[sample]), targets[sample])
             cast(Any, loss).backward()
