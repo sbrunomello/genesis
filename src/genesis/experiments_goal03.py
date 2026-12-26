@@ -286,7 +286,7 @@ def run_e03b(
         seed < 0
         or not 2 <= agents <= 8
         or condition not in {"silent", "random", "useful", "oracle"}
-        or not 1 <= steps <= 20
+        or not 2 <= steps <= 10
     ):
         raise ValueError("invalid E03B configuration")
     if persist and persist.exists():
@@ -358,91 +358,248 @@ def run_e03b(
                     }
                 )
         energy[discoverer] -= agents - 1
-    collected_agents: set[str] = set()
+
+    def run_action_phase(
+        active_target: str, first_step: int, phase_steps: int, resource_units: int
+    ) -> tuple[set[str], int]:
+        collected: set[str] = set()
+        remaining = resource_units
+        for step in range(first_step, first_step + phase_steps):
+            proposals: list[tuple[IndividualMemory, str | None, bool]] = []
+            for memory in memories:
+                belief = memory.query("resource", "located_at")
+                agent_index = int(memory.owner_id.removeprefix("agent-"))
+                destination = belief if belief else None
+                if (
+                    destination
+                    and positions[agent_index] != destination
+                    and energy[agent_index] > 0
+                ):
+                    current_index = locations.index(positions[agent_index])
+                    target_index = locations.index(destination)
+                    delta = (target_index - current_index) % agents
+                    direction = 1 if delta <= agents // 2 else -1
+                    next_location = locations[(current_index + direction) % agents]
+                    positions[agent_index] = next_location
+                    energy[agent_index] -= 1
+                    events.append(
+                        {
+                            "step": step,
+                            "type": "action",
+                            "agent": memory.owner_id,
+                            "action": "move",
+                            "location": next_location,
+                            "success": False,
+                            "energy": energy[agent_index],
+                        }
+                    )
+                    continue
+                if not destination and energy[agent_index] > 0:
+                    next_location = locations[
+                        (locations.index(positions[agent_index]) + 1) % agents
+                    ]
+                    positions[agent_index] = next_location
+                    energy[agent_index] -= 1
+                    events.append(
+                        {
+                            "step": step,
+                            "type": "action",
+                            "agent": memory.owner_id,
+                            "action": "explore",
+                            "location": next_location,
+                            "success": False,
+                            "energy": energy[agent_index],
+                        }
+                    )
+                    continue
+                can_collect = (
+                    bool(destination)
+                    and destination == active_target
+                    and positions[agent_index] == active_target
+                    and memory.owner_id not in collected
+                )
+                proposals.append((memory, destination, can_collect))
+            # Resolve simultaneous collection proposals in stable identity order.
+            for memory, destination, can_collect in proposals:
+                agent_index = int(memory.owner_id.removeprefix("agent-"))
+                success = can_collect and remaining > 0 and energy[agent_index] >= 2
+                if success:
+                    remaining -= 1
+                    energy[agent_index] -= 2
+                    collected.add(memory.owner_id)
+                events.append(
+                    {
+                        "step": step,
+                        "type": "action",
+                        "agent": memory.owner_id,
+                        "action": "collect" if success else "explore",
+                        "location": positions[agent_index],
+                        "success": success,
+                        "energy": energy[agent_index],
+                        "resource_remaining": remaining,
+                        "belief": destination,
+                        "target": active_target,
+                    }
+                )
+        return collected, remaining
+
     resource_capacity = max(1, agents // 2)
-    remaining_resource = resource_capacity
-    for step in range(1, steps + 1):
-        proposals: list[tuple[IndividualMemory, str | None, bool]] = []
-        for memory in memories:
-            belief = memory.query("resource", "located_at")
-            agent_index = int(memory.owner_id.removeprefix("agent-"))
-            destination = belief if belief else None
-            if destination and positions[agent_index] != destination and energy[agent_index] > 0:
-                current_index = locations.index(positions[agent_index])
-                target_index = locations.index(destination)
-                delta = (target_index - current_index) % agents
-                direction = 1 if delta <= agents // 2 else -1
-                next_location = locations[(current_index + direction) % agents]
-                positions[agent_index] = next_location
-                energy[agent_index] -= 1
+    initial_steps = max(1, steps // 2)
+    initial_collected, initial_remaining = run_action_phase(
+        target, 1, initial_steps, resource_capacity
+    )
+    previous_target = target
+    # Relocate the resource to a different occupied node, creating a real local discovery.
+    available_observers = [
+        index for index, location in enumerate(positions) if location != previous_target
+    ]
+    if available_observers:
+        change_discoverer = rng.choice(available_observers)
+        target = positions[change_discoverer]
+    else:
+        change_discoverer = discoverer
+        target = locations[(locations.index(previous_target) + 1) % agents]
+    change_step = initial_steps + 1
+    events.append(
+        {
+            "step": change_step,
+            "type": "environment_changed",
+            "previous_location": previous_target,
+            "location": target,
+            "resource_units": resource_capacity,
+        }
+    )
+    if positions[change_discoverer] != target:
+        positions[change_discoverer] = target
+        energy[change_discoverer] -= 1
+        events.append(
+            {
+                "step": change_step,
+                "type": "action",
+                "agent": memories[change_discoverer].owner_id,
+                "action": "explore",
+                "location": target,
+                "success": False,
+                "energy": energy[change_discoverer],
+                "reason": "local sensor sweep after relocation",
+            }
+        )
+    memories[change_discoverer].observe(
+        Observation("sensor:local:after_change", "resource", "located_at", target)
+    )
+    events.append(
+        {
+            "step": change_step,
+            "type": "observation",
+            "agent": memories[change_discoverer].owner_id,
+            "location": target,
+            "payload": {"subject": "resource", "relation": "located_at", "value": target},
+        }
+    )
+    if condition == "oracle":
+        for index, memory in enumerate(memories):
+            if index != change_discoverer:
+                memory.observe(
+                    Observation("control:authorized:after_change", "resource", "located_at", target)
+                )
                 events.append(
                     {
-                        "step": step,
-                        "type": "action",
+                        "step": change_step,
+                        "type": "observation",
                         "agent": memory.owner_id,
-                        "action": "move",
-                        "location": next_location,
-                        "success": False,
-                        "energy": energy[agent_index],
+                        "location": target,
+                        "payload": {
+                            "subject": "resource",
+                            "relation": "located_at",
+                            "value": target,
+                        },
+                        "privileged_control": True,
                     }
                 )
+    elif condition in {"useful", "random"}:
+        for receiver_index, receiver in enumerate(memories):
+            if receiver_index == change_discoverer:
                 continue
-            if not destination and energy[agent_index] > 0:
-                next_location = locations[(locations.index(positions[agent_index]) + 1) % agents]
-                positions[agent_index] = next_location
-                energy[agent_index] -= 1
-                events.append(
-                    {
-                        "step": step,
-                        "type": "action",
-                        "agent": memory.owner_id,
-                        "action": "explore",
-                        "location": next_location,
-                        "success": False,
-                        "energy": energy[agent_index],
-                    }
-                )
-                continue
-            can_collect = (
-                bool(destination)
-                and positions[agent_index] == target
-                and memory.owner_id not in collected_agents
+            if condition == "useful":
+                communicated_value = target
+                content = "resource location after environment change"
+                source = "discovery:after_change"
+            else:
+                decoys = [location for location in locations if location != target]
+                communicated_value = rng.choice(decoys)
+                content = "random location after environment change"
+                source = "random-control:after_change"
+            receiver.receive(
+                Observation(source, "resource", "located_at", communicated_value),
+                memories[change_discoverer].owner_id,
             )
-            proposals.append((memory, destination, can_collect))
-        # Resolve simultaneous collection proposals in stable identity order.
-        for memory, destination, can_collect in proposals:
-            agent_index = int(memory.owner_id.removeprefix("agent-"))
-            success = can_collect and remaining_resource > 0 and energy[agent_index] >= 2
-            if success:
-                remaining_resource -= 1
-                energy[agent_index] -= 2
-                collected_agents.add(memory.owner_id)
             events.append(
                 {
-                    "step": step,
-                    "type": "action",
-                    "agent": memory.owner_id,
-                    "action": "collect" if success else "explore",
-                    "location": positions[agent_index],
-                    "success": success,
-                    "energy": energy[agent_index],
-                    "resource_remaining": remaining_resource,
-                    "belief": destination,
+                    "step": change_step,
+                    "type": "message",
+                    "sender": memories[change_discoverer].owner_id,
+                    "receiver": receiver.owner_id,
+                    "content": content,
+                    "payload": {
+                        "subject": "resource",
+                        "relation": "located_at",
+                        "value": communicated_value,
+                    },
+                    "virtual_cost": 1,
+                    "environment_phase": 2,
                 }
             )
+        energy[change_discoverer] -= agents - 1
+    post_change_steps = steps - initial_steps
+    post_change_collected, post_change_remaining = run_action_phase(
+        target, change_step + 1, post_change_steps, resource_capacity
+    )
+    collected_agents = initial_collected | post_change_collected
+    remaining_resource = post_change_remaining
+    post_change_knowledge_owners = {
+        memory.owner_id for memory in memories if memory.query("resource", "located_at") == target
+    }
+    total_message_bytes = sum(
+        len(json.dumps(event.get("payload", {}), sort_keys=True).encode("utf-8"))
+        for event in events
+        if event["type"] == "message"
+    )
+    energy_consumed = agents * 10 - sum(energy)
     result = {
         "condition": condition,
         "resource_location": target,
+        "initial_resource_location": previous_target,
         "agents": agents,
         "steps": steps,
         "collective_success": int(bool(collected_agents)),
-        "resource_collected": len(collected_agents),
+        "initial_resource_collected": len(initial_collected),
+        "post_change_resource_collected": len(post_change_collected),
+        "resource_collected": len(initial_collected) + len(post_change_collected),
+        "resource_capacity_total": resource_capacity * 2,
+        "post_change_information_owners": len(post_change_knowledge_owners),
+        "post_change_information_used": len(post_change_collected & post_change_knowledge_owners),
+        "post_change_population_utilization": len(post_change_collected) / agents,
+        "post_change_information_utilization": (
+            len(post_change_collected & post_change_knowledge_owners)
+            / len(post_change_knowledge_owners)
+            if post_change_knowledge_owners
+            else 0.0
+        ),
         "resource_remaining": remaining_resource,
+        "resource_efficiency": (len(initial_collected) + len(post_change_collected))
+        / (resource_capacity * 2),
+        "energy_consumed_virtual": energy_consumed,
         "energy_remaining": dict(zip((item.owner_id for item in memories), energy, strict=True)),
         "message_count": sum(event["type"] == "message" for event in events),
+        "post_change_message_count": sum(
+            event["type"] == "message" and event.get("environment_phase") == 2 for event in events
+        ),
+        "message_payload_bytes": total_message_bytes,
         "shared_knowledge_owners": sum(
             memory.query("resource", "located_at") == target for memory in memories
         ),
+        "stale_current_belief_owners": agents - len(post_change_knowledge_owners),
+        "environment_change_step": change_step,
         "individuals": [
             {
                 "id": memory.owner_id,
@@ -461,6 +618,9 @@ def run_e03b(
         "agents": agents,
         "condition": condition,
         "steps": steps,
+        "initial_phase_steps": initial_steps,
+        "post_change_phase_steps": post_change_steps,
+        "environment_change": "resource relocated to an occupied non-current node",
         "map_nodes": locations,
         "resource_count": 1,
         "resource_units": resource_capacity,

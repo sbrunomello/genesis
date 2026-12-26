@@ -86,9 +86,14 @@ def _view(path: Path) -> None:
         agent_locations = {agent_id: f"node-{index}" for index, agent_id in enumerate(agent_ids)}
         agent_energy = {agent_id: 10 for agent_id in agent_ids}
         visible_memories: dict[str, list[dict[str, Any]]] = {agent_id: [] for agent_id in agent_ids}
+        active_resource_location = str(
+            result.get("initial_resource_location", result["resource_location"])
+        )
         visible = events[: cursor["value"]]
         for event in visible:
-            if event["type"] == "action":
+            if event["type"] == "environment_changed":
+                active_resource_location = str(event["location"])
+            elif event["type"] == "action":
                 agent_locations[event["agent"]] = event["location"]
                 agent_energy[event["agent"]] = int(event["energy"])
             elif event["type"] == "observation":
@@ -105,7 +110,7 @@ def _view(path: Path) -> None:
                 x, 165, text=agent_locations.get(f"agent-{i}", f"node-{i}"), fill="#b9c8dc"
             )
         canvas.create_text(
-            22, 24, anchor="w", text=f"Resource · {result['resource_location']}", fill="#73e0ad"
+            22, 24, anchor="w", text=f"Resource · {active_resource_location}", fill="#73e0ad"
         )
         feed.delete(0, tk.END)
         for item in visible[-80:]:
@@ -129,9 +134,7 @@ def _view(path: Path) -> None:
         for event in history[-12:]:
             detail.insert(tk.END, json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
         detail.configure(state="disabled")
-        resource_capacity = int(result.get("resource_collected", 0)) + int(
-            result.get("resource_remaining", 0)
-        )
+        resource_capacity = int(result.get("resource_capacity_total", 0))
         collected_so_far = sum(
             event.get("action") == "collect" and event.get("success") is True for event in visible
         )

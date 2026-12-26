@@ -35,19 +35,24 @@ def test_e03a_is_bounded_and_records_distinct_control_groups(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "condition,expected", [("silent", 1), ("random", 1), ("useful", 2), ("oracle", 2)]
+    "condition,per_phase,owners,messages",
+    [("silent", 1, 1, 0), ("random", 1, 1, 6), ("useful", 2, 4, 6), ("oracle", 2, 4, 0)],
 )
 def test_e03b_communication_intervention_changes_shared_access(
-    tmp_path, monkeypatch, condition, expected
+    tmp_path, monkeypatch, condition, per_phase, owners, messages
 ) -> None:
     monkeypatch.chdir(tmp_path)
     result = run_e03b(seed=5, agents=4, condition=condition, steps=4)
-    assert result["resource_collected"] == expected
+    assert result["initial_resource_collected"] == per_phase
+    assert result["post_change_resource_collected"] == per_phase
+    assert result["resource_collected"] == 2 * per_phase
     assert result["emergence_claim"] is False
     assert all(value >= 0 for value in result["energy_remaining"].values())
-    assert result["resource_remaining"] == 2 - expected
-    expected_owners = 4 if condition in {"useful", "oracle"} else 1
-    assert result["shared_knowledge_owners"] == expected_owners
+    assert result["resource_remaining"] == 2 - per_phase
+    assert result["shared_knowledge_owners"] == owners
+    assert result["message_count"] == messages
+    assert result["initial_resource_location"] != result["resource_location"]
+    assert result["environment_change_step"] > 0
     assert len(result["individuals"]) == 4
     assert all(
         "memories" in individual and "energy" in individual for individual in result["individuals"]
@@ -59,6 +64,18 @@ def test_e03b_communication_intervention_changes_shared_access(
 def test_e03b_persistence_refuses_overwrite(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     output = tmp_path / "saved.json"
-    run_e03b(seed=5, agents=2, condition="useful", steps=1, persist=output)
+    run_e03b(seed=5, agents=2, condition="useful", steps=2, persist=output)
     with pytest.raises(FileExistsError):
-        run_e03b(seed=5, agents=2, condition="useful", steps=1, persist=output)
+        run_e03b(seed=5, agents=2, condition="useful", steps=2, persist=output)
+
+
+def test_e03b_useful_message_changes_post_relocation_use(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    random_control = run_e03b(seed=11, agents=4, condition="random", steps=4)
+    useful = run_e03b(seed=11, agents=4, condition="useful", steps=4)
+    assert random_control["message_count"] == useful["message_count"] == 6
+    assert random_control["message_payload_bytes"] == useful["message_payload_bytes"]
+    assert random_control["post_change_information_owners"] == 1
+    assert useful["post_change_information_owners"] == 4
+    assert random_control["post_change_resource_collected"] == 1
+    assert useful["post_change_resource_collected"] == 2

@@ -1,5 +1,11 @@
 # Research log
 
+## 2026-12-26 — E03B environmental-change extension
+
+**Predeclared extension.** Add one resource relocation after half of the bounded action steps. Relocate it to an occupied node different from the old location so one local sensor can discover the change. Then apply the same condition (silent, random, useful, or oracle) and score new correct-information owners and post-change resource use. Random and useful conditions must have matching message count and payload size. This tests whether a specific useful message helps after environmental change; it is not a learned social policy.
+
+**Implementation observation.** The simulation now records the old and new resource sites, local observation, condition-specific post-change messages, stale/current owner-scoped beliefs, virtual energy, both phase outcomes, and information utilization. The viewer reconstructs the resource site and agent memories only from events already revealed in the replay. Local focused tests passed; final multi-seed runs and their metrics are pending.
+
 ## 2026-12-26 — Goal 03 implementation and initial runs
 
 **Preparation.** Verified PR #1 (Goal 02) was merged on GitHub. Fetched `origin/main`, fast-forwarded local `main` from `dde2a47` to `a918fa1`, and created `feature/goal-03-cognitive-evolution` with a clean worktree.
