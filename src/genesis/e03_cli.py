@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
 from genesis.experiments_goal03 import run_e03a, run_e03b
+from genesis.shared_world import SharedWorld, WorldConfig
 
 
 def main() -> None:
@@ -20,6 +22,9 @@ def main() -> None:
     e03a.add_argument("--phases", type=int, default=4)
     e03a.add_argument("--facts-per-phase", type=int, default=8)
     e03a.add_argument("--updates-per-phase", type=int, default=80)
+    e03a.add_argument(
+        "--rule", choices=("linear_shift", "scaled_shift", "xor_shift"), default="linear_shift"
+    )
     e03b = commands.add_parser("e03b", help="run collective-knowledge intervention")
     e03b.add_argument("--seed", type=int, default=29)
     e03b.add_argument("--agents", type=int, default=4)
@@ -30,11 +35,66 @@ def main() -> None:
     e03b.add_argument("--persist", type=Path)
     viewer = commands.add_parser("view", help="inspect a persisted E03B result")
     viewer.add_argument("result", type=Path)
+    world = commands.add_parser("world", help="start and save a shared-world simulation")
+    world.add_argument("--seed", type=int, default=29)
+    world.add_argument("--agents", type=int, default=4)
+    world.add_argument("--steps", type=int, default=10)
+    world.add_argument("--output", type=Path, required=True)
+    live = commands.add_parser("live", help="start a local interactive shared-world run")
+    live.add_argument("--seed", type=int, default=29)
+    live.add_argument("--agents", type=int, default=4)
+    live.add_argument("--max-steps", type=int, default=100)
+    resume = commands.add_parser("resume", help="resume a saved shared-world execution")
+    resume.add_argument("snapshot", type=Path)
+    resume.add_argument("--steps", type=int, default=10, help="additional steps to execute")
+    resume.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "e03a":
-        result = run_e03a(args.seed, args.phases, args.facts_per_phase, args.updates_per_phase)
+        result = run_e03a(
+            args.seed, args.phases, args.facts_per_phase, args.updates_per_phase, args.rule
+        )
     elif args.command == "e03b":
         result = run_e03b(args.seed, args.agents, args.condition, args.steps, args.persist)
+    elif args.command == "world":
+        world_state = SharedWorld(
+            WorldConfig(seed=args.seed, agent_ids=tuple(f"agent-{i}" for i in range(args.agents)))
+        )
+        if not 1 <= args.steps <= world_state.config.max_steps:
+            parser.error("--steps must be within the configured world step limit")
+        for _ in range(args.steps):
+            world_state.step()
+        artifact = world_state.save_snapshot(args.output)
+        result = {
+            "run_id": world_state.run_id,
+            "seed": world_state.config.seed,
+            "step_index": world_state.step_index,
+            "event_count": len(world_state.events),
+            "snapshot": str(artifact),
+        }
+    elif args.command == "resume":
+        world_state = SharedWorld.load_snapshot(args.snapshot)
+        if not 1 <= args.steps <= world_state.config.max_steps - world_state.step_index:
+            parser.error("--steps exceeds the remaining configured world step limit")
+        for _ in range(args.steps):
+            world_state.step()
+        artifact = world_state.save_snapshot(args.output)
+        result = {
+            "run_id": world_state.run_id,
+            "seed": world_state.config.seed,
+            "step_index": world_state.step_index,
+            "event_count": len(world_state.events),
+            "snapshot": str(artifact),
+        }
+    elif args.command == "live":
+        live_world = SharedWorld(
+            WorldConfig(
+                seed=args.seed,
+                agent_ids=tuple(f"agent-{i}" for i in range(args.agents)),
+                max_steps=args.max_steps,
+            )
+        )
+        _view_document(live_world.to_document(), live_world=live_world)
+        return
     else:
         _view(args.result)
         return
@@ -44,18 +104,32 @@ def main() -> None:
 def _view(path: Path) -> None:
     """Render recorded events; this interface never changes simulation state."""
     document = json.loads(path.read_text(encoding="utf-8"))
-    result = document.get("result", document)
+    _view_document(document.get("result", document))
+
+
+def _view_document(document: dict[str, Any], live_world: SharedWorld | None = None) -> None:
+    """Render persisted events or advance a live world only through user controls."""
+    result = _normalize_world_document(document)
     events = result["events"]
     root = tk.Tk()
-    root.title("GENESIS | E03B research viewer")
+    root.title("GENESIS | SharedWorld live" if live_world else "GENESIS | research viewer")
     root.geometry("920x640")
     title = ttk.Label(
         root,
-        text=f"Genesis World · {result['condition']} communication",
+        text=(
+            f"Genesis World · {result['condition']} communication"
+            if result["condition"] in {"silent", "random", "useful", "oracle"}
+            else f"Genesis World · {result['condition']}"
+        ),
         font=("Segoe UI", 16, "bold"),
     )
     title.pack(anchor="w", padx=16, pady=(14, 4))
-    ttk.Label(root, text="Recorded simulation events · observation only").pack(anchor="w", padx=16)
+    subtitle = (
+        "Live simulation · controls advance the world"
+        if live_world
+        else "Recorded simulation events · observation only"
+    )
+    ttk.Label(root, text=subtitle).pack(anchor="w", padx=16)
     frame = ttk.Frame(root)
     frame.pack(fill="both", expand=True, padx=16, pady=12)
     canvas = tk.Canvas(frame, bg="#101827", height=260, highlightthickness=0)
@@ -69,7 +143,9 @@ def _view(path: Path) -> None:
     feed = tk.Listbox(event_panel, height=12, font=("Consolas", 9))
     feed.pack(fill="both", expand=True)
     ttk.Label(profile_panel, text="Individual profile").pack(anchor="w")
-    agent_ids = [f"agent-{index}" for index in range(int(result["agents"]))]
+    agent_ids = list(
+        result.get("agent_ids", [f"agent-{index}" for index in range(int(result["agents"]))])
+    )
     selected_agent = tk.StringVar(value=agent_ids[0])
     chooser = ttk.Combobox(
         profile_panel, textvariable=selected_agent, values=agent_ids, state="readonly", width=15
@@ -83,8 +159,13 @@ def _view(path: Path) -> None:
 
     def render() -> None:
         canvas.delete("all")
-        agent_locations = {agent_id: f"node-{index}" for index, agent_id in enumerate(agent_ids)}
-        agent_energy = {agent_id: 10 for agent_id in agent_ids}
+        initial_agent_nodes = result.get("initial_agent_nodes", {})
+        agent_locations = {
+            agent_id: initial_agent_nodes.get(agent_id, f"node-{index}")
+            for index, agent_id in enumerate(agent_ids)
+        }
+        config = result.get("config", {})
+        agent_energy = {agent_id: int(config.get("initial_energy", 10)) for agent_id in agent_ids}
         visible_memories: dict[str, list[dict[str, Any]]] = {agent_id: [] for agent_id in agent_ids}
         active_resource_location = str(
             result.get("initial_resource_location", result["resource_location"])
@@ -92,23 +173,66 @@ def _view(path: Path) -> None:
         visible = events[: cursor["value"]]
         for event in visible:
             if event["type"] == "environment_changed":
-                active_resource_location = str(event["location"])
+                active_resource_location = str(event.get("location", event.get("node")))
             elif event["type"] == "action":
-                agent_locations[event["agent"]] = event["location"]
-                agent_energy[event["agent"]] = int(event["energy"])
+                agent_locations[event["agent"]] = str(event.get("location", event.get("node")))
+                if "energy" in event:
+                    agent_energy[event["agent"]] = int(event["energy"])
             elif event["type"] == "observation":
-                visible_memories[event["agent"]].append(event["payload"])
-            elif event["type"] == "message":
+                payload = event.get("payload") or {
+                    "subject": event.get("resource"),
+                    "relation": "located_at",
+                    "value": event.get("node", event.get("location")),
+                }
+                visible_memories[event["agent"]].append(payload)
+            elif event["type"] in {"message", "message_received"}:
                 if event["sender"]:
                     agent_energy[event["sender"]] -= int(event.get("virtual_cost", 0))
                 visible_memories[event["receiver"]].append(event["payload"])
-        xs = [160 + i * 180 for i in range(max(2, int(result["agents"])))]
-        for i, x in enumerate(xs):
-            canvas.create_oval(x - 28, 85, x + 28, 141, outline="#8191a8", width=2)
-            canvas.create_text(x, 113, text=f"N{i}", fill="white", font=("Segoe UI", 11, "bold"))
-            canvas.create_text(
-                x, 165, text=agent_locations.get(f"agent-{i}", f"node-{i}"), fill="#b9c8dc"
+            elif event["type"] == "message_sent":
+                agent_energy[event["sender"]] = int(
+                    event.get("energy", agent_energy[event["sender"]])
+                )
+        node_ids = list(config.get("nodes", [f"node-{i}" for i in range(max(2, len(agent_ids)))]))
+        canvas_width = max(600, canvas.winfo_width())
+        center_x = canvas_width / 2
+        center_y = 112
+        radius_x = max(170, min(340, (canvas_width - 120) / 2))
+        radius_y = 64
+        node_positions = [
+            (
+                center_x + radius_x * math.cos(-math.pi / 2 + 2 * math.pi * i / len(node_ids)),
+                center_y + radius_y * math.sin(-math.pi / 2 + 2 * math.pi * i / len(node_ids)),
             )
+            for i in range(len(node_ids))
+        ]
+        for index, (x, y) in enumerate(node_positions):
+            next_x, next_y = node_positions[(index + 1) % len(node_positions)]
+            canvas.create_line(x, y, next_x, next_y, fill="#39475c", width=2)
+        for i, (node, (x, y)) in enumerate(zip(node_ids, node_positions, strict=True)):
+            canvas.create_oval(
+                x - 28, y - 28, x + 28, y + 28, outline="#8191a8", fill="#1d293a", width=2
+            )
+            canvas.create_text(x, y, text=f"N{i}", fill="white", font=("Segoe UI", 11, "bold"))
+            if node == active_resource_location:
+                canvas.create_oval(
+                    x + 17, y - 29, x + 29, y - 17, outline="#73e0ad", fill="#73e0ad"
+                )
+            canvas.create_text(x, y + 39, text=node, fill="#b9c8dc")
+            colocated = [agent_id for agent_id in agent_ids if agent_locations[agent_id] == node]
+            for agent_index, individual_id in enumerate(colocated):
+                dot_x = x + (agent_index - (len(colocated) - 1) / 2) * 22
+                dot_y = y + 59
+                canvas.create_oval(
+                    dot_x - 8, dot_y - 8, dot_x + 8, dot_y + 8, outline="#a9d8ff", fill="#4287b5"
+                )
+                canvas.create_text(
+                    dot_x,
+                    dot_y,
+                    text=str(agent_ids.index(individual_id)),
+                    fill="white",
+                    font=("Segoe UI", 8, "bold"),
+                )
         canvas.create_text(
             22, 24, anchor="w", text=f"Resource · {active_resource_location}", fill="#73e0ad"
         )
@@ -138,7 +262,7 @@ def _view(path: Path) -> None:
         collected_so_far = sum(
             event.get("action") == "collect" and event.get("success") is True for event in visible
         )
-        messages_so_far = sum(event.get("type") == "message" for event in visible)
+        messages_so_far = sum(event.get("type") in {"message", "message_sent"} for event in visible)
         status.config(
             text=(
                 f"Step {cursor['step']} · {cursor['value']} events · "
@@ -149,16 +273,21 @@ def _view(path: Path) -> None:
 
     def advance() -> bool:
         if cursor["value"] < len(events):
-            cursor["step"] = int(events[cursor["value"]]["step"])
-            cursor["value"] += 1
+            step = int(events[cursor["value"]]["step"])
+            while cursor["value"] < len(events) and int(events[cursor["value"]]["step"]) == step:
+                cursor["value"] += 1
+            cursor["step"] = step
             render()
             return True
+        if live_world is not None and live_world.step_index < live_world.config.max_steps:
+            live_world.step()
+            return advance()
         return False
 
     chooser.bind("<<ComboboxSelected>>", lambda _event: render())
     controls = ttk.Frame(root)
     controls.pack(anchor="w", padx=16, pady=(0, 12))
-    ttk.Button(controls, text="Advance one event", command=advance).pack(side="left")
+    ttk.Button(controls, text="Advance one step", command=advance).pack(side="left")
     speed = tk.StringVar(value="1x")
     ttk.Combobox(
         controls,
@@ -187,6 +316,23 @@ def _view(path: Path) -> None:
     ttk.Button(controls, text="Pause", command=pause).pack(side="left", padx=8)
     render()
     root.mainloop()
+
+
+def _normalize_world_document(document: dict[str, Any]) -> dict[str, Any]:
+    """Adapt a checkpoint to the common replay-view fields without exposing future events."""
+    if document.get("format_version") != 1 or "resource_state" not in document:
+        return document
+    config = document["config"]
+    return {
+        **document,
+        "condition": "shared world · learned individual policies",
+        "agents": len(config["agent_ids"]),
+        "agent_ids": config["agent_ids"],
+        "initial_agent_nodes": document.get("initial_agent_nodes", {}),
+        "initial_resource_location": config["resource_sites"][0][1],
+        "resource_location": next(iter(document["resource_state"].values()))["node"],
+        "resource_capacity_total": sum(site[2] for site in config["resource_sites"]),
+    }
 
 
 if __name__ == "__main__":

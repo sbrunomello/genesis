@@ -34,6 +34,18 @@ def test_e03a_is_bounded_and_records_distinct_control_groups(tmp_path, monkeypat
     assert (tmp_path / result["artifact"]).exists()
 
 
+def test_e03a_supports_multiple_explicit_procedural_rules(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    for rule_name in ("linear_shift", "scaled_shift", "xor_shift"):
+        result = run_e03a(
+            seed=8, phases=2, facts_per_phase=4, updates_per_phase=1, rule_name=rule_name
+        )
+        assert result["rule_name"] == rule_name
+        assert (tmp_path / result["artifact"]).exists()
+    with pytest.raises(ValueError, match="E03A"):
+        run_e03a(seed=8, phases=2, facts_per_phase=4, updates_per_phase=1, rule_name="unknown")
+
+
 @pytest.mark.parametrize(
     "condition,per_phase,owners,messages",
     [("silent", 1, 1, 0), ("random", 1, 1, 6), ("useful", 2, 4, 6), ("oracle", 2, 4, 0)],

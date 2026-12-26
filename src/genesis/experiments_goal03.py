@@ -83,7 +83,11 @@ def _write_run(
 
 
 def run_e03a(
-    seed: int = 17, phases: int = 4, facts_per_phase: int = 8, updates_per_phase: int = 80
+    seed: int = 17,
+    phases: int = 4,
+    facts_per_phase: int = 8,
+    updates_per_phase: int = 80,
+    rule_name: str = "linear_shift",
 ) -> dict[str, Any]:
     """Compare frozen, sequential, replay, external-memory, and hybrid learners."""
     if (
@@ -91,6 +95,7 @@ def run_e03a(
         or not 2 <= phases <= 8
         or not 2 <= facts_per_phase <= 32
         or not 1 <= updates_per_phase <= 500
+        or rule_name not in {"linear_shift", "scaled_shift", "xor_shift"}
     ):
         raise ValueError("seed/phases/facts/updates outside bounded E03A limits")
     started = time.perf_counter()
@@ -106,7 +111,13 @@ def run_e03a(
             pair = relation * entity_count + entity
             features[pair, entity] = 1
             features[pair, entity_count + relation] = 1
-            targets[pair] = (entity + 3 * relation) % entity_count
+            if rule_name == "linear_shift":
+                target = entity + 3 * relation
+            elif rule_name == "scaled_shift":
+                target = 2 * entity + 3 * relation
+            else:
+                target = entity ^ (3 * relation)
+            targets[pair] = target % entity_count
     training_entities = [entity for entity in range(entity_count) if entity % 4 != 0]
     held_out_entities = [entity for entity in range(entity_count) if entity % 4 == 0]
     sequential = nn.Sequential(nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count))
@@ -256,11 +267,12 @@ def run_e03a(
         "batch_size": min(8, len(training_entities)),
         "evaluation": "inference_mode",
         "replay_capacity": min(32, pair_count),
-        "target_rule": "(entity + 3 * relation) % entity_count",
+        "target_rule_name": rule_name,
         "note": "procedural compositional relation rule; no emergent behavior claim",
     }
     result = {
         "hypothesis": "external or hybrid memory may retain sequentially acquired exact relations",
+        "rule_name": rule_name,
         "groups": ["frozen", "sequential_neural", "neural_replay", "external_memory", "hybrid"],
         "phase_metrics": rows,
         "interpretation": "memory groups use exact lookup; neural groups use learned classifier",

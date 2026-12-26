@@ -1,5 +1,13 @@
 # Research log
 
+## 2026-12-26 — Persistent SharedWorld and procedural-rule extension
+
+**Predeclared engineering check.** Establish a bounded graph world with explicit resource and action rules, local sensor outputs, typed actions and feedback. Test that individual learning tables, memories, body/environment state, events, pending messages, RNG state, seed, and execution identity survive a snapshot and produce the same continued trajectory as an uninterrupted run. Add distinct procedural E03A rules as separately recorded conditions. No learning convergence criterion was declared.
+
+**Implementation observation.** Added a separate `SharedWorld` engine with per-agent tabular Q updates, owner-scoped structured memory, local sensing, authorized typed communication, finite energy and resources, simultaneous ID-ordered collection, and an event log. Versioned snapshots have SHA-256 manifests and refuse overwrite; the CLI can start, resume, view, or run a user-controlled live UI. The view adapter uses the same event stream. A first manual UI check showed its button advanced one event rather than one world step; the control now advances an entire step and reveals its events together. The live UI was visually exercised before this correction; a fresh visual check of the corrected UI and final benchmark results remain pending.
+
+**Deterministic validation.** Snapshot-resume tests include pending message delivery and compare the resumed document after five steps with an uninterrupted run. Sensor visibility, owner-scoped receipt, simultaneous resource scarcity, configuration bounds, hash corruption, CLI run identity, and the live-view event stream each have focused tests. Ruff and MyPy passed; after a test assertion correction, the full local suite passed 43 tests. Multi-rule seed runs and initial CPU/memory benchmark results remain pending.
+
 ## 2026-12-26 — E03B environmental-change extension
 
 **Predeclared extension.** Add one resource relocation after half of the bounded action steps. Relocate it to an occupied node different from the old location so one local sensor can discover the change. Then apply the same condition (silent, random, useful, or oracle) and score new correct-information owners and post-change resource use. Random and useful conditions must have matching message count and payload size. This tests whether a specific useful message helps after environmental change; it is not a learned social policy.

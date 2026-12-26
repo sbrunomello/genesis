@@ -16,6 +16,8 @@ Every result distinguishes programmed behavior, learned behavior, observed behav
 
 GENESIS remains a local modular monolith. Cognition, memory, communication, body interfaces, and environments have explicit boundaries. Genesis LM is one experimental model and optional language interface, not the required decision center. The environment owns its state and resolves simultaneous actions; agents receive observations through a defined interface.
 
+The Goal 03 graph-world baseline keeps one tabular action-value policy per individual and updates it from local sensor state and recorded action consequences. That is an explicit learned mechanism with a hand-specified reward function, not evidence of social emergence. Environment snapshots preserve learning state and execution identity so a resumed run can be compared with an uninterrupted trajectory.
+
 This charter is the canonical statement of scientific identity. `AGENTS.md` is the canonical development policy. Architecture, methodology, and roadmap documents link to this charter rather than duplicate its normative text. A significant change to the scientific direction requires a documented rationale and explicit project decision before implementation.
 
 ## Roadmap
