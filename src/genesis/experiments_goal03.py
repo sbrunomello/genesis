@@ -96,67 +96,168 @@ def run_e03a(
     started = time.perf_counter()
     random.seed(seed)
     torch.manual_seed(seed)
-    count = phases * facts_per_phase
-    inputs = torch.eye(count)
-    targets = torch.tensor([(i * 7 + 3) % count for i in range(count)], dtype=torch.long)
-    sequential = nn.Sequential(nn.Linear(count, 32), nn.Tanh(), nn.Linear(32, count))
-    replay_model = nn.Sequential(nn.Linear(count, 32), nn.Tanh(), nn.Linear(32, count))
+    entity_count = facts_per_phase
+    input_count = entity_count + phases
+    pair_count = phases * entity_count
+    features = torch.zeros(pair_count, input_count)
+    targets = torch.empty(pair_count, dtype=torch.long)
+    for relation in range(phases):
+        for entity in range(entity_count):
+            pair = relation * entity_count + entity
+            features[pair, entity] = 1
+            features[pair, entity_count + relation] = 1
+            targets[pair] = (entity + 3 * relation) % entity_count
+    training_entities = [entity for entity in range(entity_count) if entity % 4 != 0]
+    held_out_entities = [entity for entity in range(entity_count) if entity % 4 == 0]
+    sequential = nn.Sequential(nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count))
+    replay_model = nn.Sequential(nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count))
+    frozen = nn.Sequential(nn.Linear(input_count, 32), nn.Tanh(), nn.Linear(32, entity_count))
     sequential_optimizer = torch.optim.AdamW(sequential.parameters(), lr=0.02)
     replay_optimizer = torch.optim.AdamW(replay_model.parameters(), lr=0.02)
     seen: list[int] = []
     replay: list[int] = []
     external: dict[int, int] = {}
     rows: list[dict[str, Any]] = []
+    initial_phase_accuracy: dict[str, list[float]] = {"sequential": [], "replay": []}
     for phase in range(phases):
-        new = list(range(phase * facts_per_phase, (phase + 1) * facts_per_phase))
+        start = phase * entity_count
+        new = [start + entity for entity in training_entities]
+        held_out = [start + entity for entity in held_out_entities]
+        batch_size = min(8, len(new))
         external.update({index: int(targets[index]) for index in new})
         seen.extend(new)
+        training_started = time.perf_counter()
         for _ in range(updates_per_phase):
-            sample = random.sample(new, min(8, len(new)))
+            sample = random.sample(new, batch_size)
             sequential_optimizer.zero_grad(set_to_none=True)
-            loss = nn.functional.cross_entropy(sequential(inputs[sample]), targets[sample])
+            loss = nn.functional.cross_entropy(sequential(features[sample]), targets[sample])
             cast(Any, loss).backward()
             sequential_optimizer.step()
-        phase_replay = (replay + new)[-min(32, phases * facts_per_phase) :]
+        phase_replay = (replay + new)[-min(32, pair_count) :]
         replay = phase_replay
         for _ in range(updates_per_phase):
-            sample = random.sample(replay, min(8, len(replay)))
+            sample = random.sample(replay, batch_size)
             replay_optimizer.zero_grad(set_to_none=True)
-            loss = nn.functional.cross_entropy(replay_model(inputs[sample]), targets[sample])
+            loss = nn.functional.cross_entropy(replay_model(features[sample]), targets[sample])
             cast(Any, loss).backward()
             replay_optimizer.step()
+        training_seconds = time.perf_counter() - training_started
+        inference_started = time.perf_counter()
         with torch.inference_mode():
-            sequential_prediction = sequential(inputs[seen]).argmax(dim=1).tolist()
-            replay_prediction = replay_model(inputs[seen]).argmax(dim=1).tolist()
+            sequential_prediction = sequential(features[seen]).argmax(dim=1).tolist()
+            replay_prediction = replay_model(features[seen]).argmax(dim=1).tolist()
+            frozen_prediction = frozen(features[seen]).argmax(dim=1).tolist()
+            sequential_generalization = sequential(features[held_out]).argmax(dim=1).tolist()
+            replay_generalization = replay_model(features[held_out]).argmax(dim=1).tolist()
+            frozen_generalization = frozen(features[held_out]).argmax(dim=1).tolist()
+            prior = [index for index in seen if index not in new]
+            sequential_retained = (
+                sequential(features[prior]).argmax(dim=1).tolist() if prior else []
+            )
+            replay_retained = replay_model(features[prior]).argmax(dim=1).tolist() if prior else []
+            sequential_acquired = sequential(features[new]).argmax(dim=1).tolist()
+            replay_acquired = replay_model(features[new]).argmax(dim=1).tolist()
+        inference_seconds = time.perf_counter() - inference_started
+        memory_started = time.perf_counter()
+        external_prediction = [external.get(index) for index in seen]
+        memory_lookup_seconds = time.perf_counter() - memory_started
         sequential_accuracy = sum(
             a == int(targets[i]) for i, a in zip(seen, sequential_prediction, strict=True)
         ) / len(seen)
         replay_accuracy = sum(
             a == int(targets[i]) for i, a in zip(seen, replay_prediction, strict=True)
         ) / len(seen)
+        frozen_accuracy = sum(
+            a == int(targets[i]) for i, a in zip(seen, frozen_prediction, strict=True)
+        ) / len(seen)
+        external_accuracy = sum(
+            prediction == int(targets[index])
+            for index, prediction in zip(seen, external_prediction, strict=True)
+        ) / len(seen)
+        sequential_gen = sum(
+            a == int(targets[i]) for i, a in zip(held_out, sequential_generalization, strict=True)
+        ) / len(held_out)
+        replay_gen = sum(
+            a == int(targets[i]) for i, a in zip(held_out, replay_generalization, strict=True)
+        ) / len(held_out)
+        frozen_gen = sum(
+            a == int(targets[i]) for i, a in zip(held_out, frozen_generalization, strict=True)
+        ) / len(held_out)
+        sequential_acquisition = sum(
+            a == int(targets[i]) for i, a in zip(new, sequential_acquired, strict=True)
+        ) / len(new)
+        replay_acquisition = sum(
+            a == int(targets[i]) for i, a in zip(new, replay_acquired, strict=True)
+        ) / len(new)
+        if phase:
+            sequential_retention = sum(
+                a == int(targets[i]) for i, a in zip(prior, sequential_retained, strict=True)
+            ) / len(prior)
+            replay_retention = sum(
+                a == int(targets[i]) for i, a in zip(prior, replay_retained, strict=True)
+            ) / len(prior)
+            sequential_forgetting = (
+                sum(initial_phase_accuracy["sequential"]) / phase - sequential_retention
+            )
+            replay_forgetting = sum(initial_phase_accuracy["replay"]) / phase - replay_retention
+        else:
+            sequential_retention = replay_retention = None
+            sequential_forgetting = replay_forgetting = 0.0
+        initial_phase_accuracy["sequential"].append(sequential_acquisition)
+        initial_phase_accuracy["replay"].append(replay_acquisition)
         rows.append(
             {
                 "phase": phase + 1,
                 "facts_acquired": len(new),
+                "batch_size": batch_size,
                 "evaluated_facts": len(seen),
-                "frozen_baseline_accuracy": 1 / count,
+                "held_out_facts": len(held_out),
+                "frozen_baseline_accuracy": frozen_accuracy,
+                "frozen_generalization_accuracy": frozen_gen,
                 "sequential_neural_accuracy": sequential_accuracy,
+                "sequential_acquisition_accuracy": sequential_acquisition,
+                "sequential_retention_accuracy": sequential_retention,
+                "sequential_forgetting": sequential_forgetting,
+                "sequential_generalization_accuracy": sequential_gen,
                 "replay_neural_accuracy": replay_accuracy,
-                "external_memory_accuracy": 1.0,
-                "hybrid_accuracy": 1.0,
+                "replay_acquisition_accuracy": replay_acquisition,
+                "replay_retention_accuracy": replay_retention,
+                "replay_forgetting": replay_forgetting,
+                "replay_generalization_accuracy": replay_gen,
+                "external_memory_accuracy": external_accuracy,
+                "external_memory_generalization_accuracy": 0.0,
+                "hybrid_accuracy": external_accuracy,
+                "hybrid_generalization_accuracy": replay_gen,
                 "neural_updates": (phase + 1) * updates_per_phase,
                 "external_memory_facts": len(external),
-                "generalization_accuracy": None,
+                "external_memory_bytes_estimate": len(json.dumps(external).encode("utf-8")),
+                "external_memory_lookup_seconds": memory_lookup_seconds,
+                "training_seconds_this_phase": training_seconds,
+                "inference_seconds": inference_seconds,
+                "neural_parameters": sum(
+                    parameter.numel() for parameter in replay_model.parameters()
+                ),
+                "neural_parameter_bytes": sum(
+                    parameter.numel() * parameter.element_size()
+                    for parameter in replay_model.parameters()
+                ),
+                "examples_processed_this_phase": updates_per_phase * batch_size,
+                "cumulative_examples_processed": (phase + 1) * updates_per_phase * batch_size,
             }
         )
     config = {
         "seed": seed,
         "phases": phases,
-        "facts_per_phase": facts_per_phase,
+        "entities": entity_count,
+        "relations": phases,
+        "facts_per_phase": len(training_entities),
+        "held_out_entities_per_relation": len(held_out_entities),
         "updates_per_phase": updates_per_phase,
+        "batch_size": min(8, len(training_entities)),
         "evaluation": "inference_mode",
-        "replay_capacity": min(32, count),
-        "note": "predefined finite relation mapping; no emergent behavior claim",
+        "replay_capacity": min(32, pair_count),
+        "target_rule": "(entity + 3 * relation) % entity_count",
+        "note": "procedural compositional relation rule; no emergent behavior claim",
     }
     result = {
         "hypothesis": "external or hybrid memory may retain sequentially acquired exact relations",
@@ -164,9 +265,9 @@ def run_e03a(
         "phase_metrics": rows,
         "interpretation": "memory groups use exact lookup; neural groups use learned classifier",
         "limitations": [
-            "finite synthetic mapping",
-            "sequential and replay learners receive different replay experience histories",
-            "unseen combinations are not tested",
+            "finite synthetic compositional rule",
+            "external memory cannot answer held-out entity/relation pairs",
+            "compute is matched by update count and batch size, not optimizer state size",
         ],
     }
     artifact = _write_run("goal-03", "e03a", seed, config, result, started)

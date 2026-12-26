@@ -28,6 +28,9 @@ def test_e03a_is_bounded_and_records_distinct_control_groups(tmp_path, monkeypat
         "hybrid",
     ]
     assert len(result["phase_metrics"]) == 2
+    assert result["phase_metrics"][-1]["held_out_facts"] > 0
+    assert 0.0 <= result["phase_metrics"][-1]["replay_generalization_accuracy"] <= 1.0
+    assert result["phase_metrics"][-1]["replay_retention_accuracy"] is not None
     assert (tmp_path / result["artifact"]).exists()
 
 
