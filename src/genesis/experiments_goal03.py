@@ -20,6 +20,7 @@ from torch import nn
 from genesis.cognition import process_memory_metrics
 from genesis.cognitive_core import IndividualMemory, Observation
 from genesis.shared_world import SharedWorld, WorldConfig
+from genesis.tabular_policy import TabularQPolicy
 from genesis.world_contracts import AgentAction, WorldObservation
 
 
@@ -793,6 +794,8 @@ def _e03b_world(
     steps: int,
     *,
     policy_updates: bool,
+    exploration_rate: float | None = None,
+    execute: bool = True,
 ) -> tuple[SharedWorld, dict[str, Any]]:
     from genesis.tabular_policy import TabularQPolicy
 
@@ -817,6 +820,7 @@ def _e03b_world(
         starting_nodes=starting_nodes,
         resource_sites=(("resource-0", "node-1", 3),),
         max_steps=steps,
+        exploration_rate=(0.15 if exploration_rate is None else exploration_rate),
         communication_mode=mode,
         message_content_intervention="randomized"
         if condition == "content_randomized"
@@ -862,6 +866,20 @@ def _e03b_world(
         "initial_positions": dict(zip(agent_ids, starting_nodes, strict=True)),
         "config": asdict(config),
     }
+    if execute:
+        _execute_e03b_world(world, scenario, condition, steps)
+    return world, scenario
+
+
+def _execute_e03b_world(
+    world: SharedWorld, scenario: dict[str, Any], condition: str, steps: int
+) -> None:
+    """Execute an already-created E03B episode using its configured controls."""
+    nodes = world.config.nodes
+    agent_ids = world.config.agent_ids
+    relocation_target = str(scenario["relocation_target"])
+    controlled = condition in {"content_truthful", "content_randomized"}
+    relocation_step = int(scenario["relocation_step"])
     pending_intervention: tuple[str, str, Observation] | None = None
     contacted: set[str] = set()
     for _ in range(steps):
@@ -915,7 +933,7 @@ def _e03b_world(
                     pending_intervention = (sender, receiver_id, fact)
                     contacted.add(receiver_id)
                     break
-    return world, scenario
+    return None
 
 
 def _e03b_metrics(world: SharedWorld, scenario: dict[str, Any]) -> dict[str, Any]:
@@ -967,6 +985,13 @@ def _e03b_metrics(world: SharedWorld, scenario: dict[str, Any]) -> dict[str, Any
         )
         for event in collected
     )
+    tabular_policies = [
+        agent.policy for agent in world.agents.values() if isinstance(agent.policy, TabularQPolicy)
+    ]
+    learned_state_count = sum(len(policy.learned_q_state_keys) for policy in tabular_policies)
+    learned_states_visited = sum(len(policy.learned_q_state_visits) for policy in tabular_policies)
+    learned_q_decisions = sum(policy.learned_q_decision_count for policy in tabular_policies)
+    policy_decisions = sum(policy.decision_count for policy in tabular_policies)
     return {
         "steps": world.step_index,
         "resource_collected": len(collected),
@@ -1018,6 +1043,14 @@ def _e03b_metrics(world: SharedWorld, scenario: dict[str, Any]) -> dict[str, Any
         "agent_experience_counts": {
             key: len(agent.experiences) for key, agent in world.agents.items()
         },
+        "policy_decisions": policy_decisions,
+        "learned_q_state_decisions": learned_q_decisions,
+        "learned_q_state_count": learned_state_count,
+        "learned_q_states_visited": learned_states_visited,
+        "learned_q_state_coverage": (
+            learned_states_visited / learned_state_count if learned_state_count else 0.0
+        ),
+        "evaluation_exploration_rate": world.config.exploration_rate,
         "learning_update_events": sum(event.get("type") == "learning_update" for event in events),
     }
 
@@ -1042,20 +1075,25 @@ def run_e03b_world(
     cpu_started = time.process_time()
     learned = condition in {"learned_silent", "learned_autonomous"}
     training, training_scenario = _e03b_world(seed, condition, steps, policy_updates=learned)
+    training_metrics = _e03b_metrics(training, training_scenario)
     evaluation_seed = _derive_experiment_seed(seed, "e03b-heldout-evaluation")
     evaluation, evaluation_scenario = _e03b_world(
         evaluation_seed,
         condition,
         steps,
         policy_updates=False,
+        exploration_rate=0.0,
+        execute=False,
     )
     if learned:
         for agent_id in evaluation.config.agent_ids:
             trained = training.agents[agent_id].policy
             evaluated = evaluation.agents[agent_id].policy
-            if hasattr(trained, "q_values") and hasattr(evaluated, "q_values"):
-                evaluated.q_values.update(trained.q_values)
-    train_metrics = _e03b_metrics(training, training_scenario)
+            if hasattr(trained, "export_learned_state") and hasattr(
+                evaluated, "load_learned_state"
+            ):
+                evaluated.load_learned_state(trained.export_learned_state())
+    _execute_e03b_world(evaluation, evaluation_scenario, condition, steps)
     eval_metrics = _e03b_metrics(evaluation, evaluation_scenario)
     result: dict[str, Any] = {
         "condition": condition,
@@ -1068,7 +1106,7 @@ def run_e03b_world(
         "hypothesis": (
             "distributed local knowledge may change held-out resource access through communication"
         ),
-        "training": {"scenario": training_scenario, "metrics": train_metrics},
+        "training": {"scenario": training_scenario, "metrics": training_metrics},
         "evaluation": {"scenario": evaluation_scenario, "metrics": eval_metrics},
         "scenario": evaluation_scenario,
         "metrics": eval_metrics,
@@ -1091,6 +1129,11 @@ def run_e03b_world(
                 "same controlled schedule; channel independently randomizes payload location"
             ),
             "oracle": "privileged external action controller knows the current resource location",
+            "evaluation_exploration": "disabled (epsilon=0) for all conditions",
+            "evaluation_memory": (
+                "individual episodic and semantic memories start empty and update only from "
+                "observations and authorized delivered messages during evaluation"
+            ),
         },
         "interpretation_limit": (
             "message counts and provenance associations alone do not establish causal "

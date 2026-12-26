@@ -45,6 +45,10 @@ class TabularQPolicy:
     q_values: dict[str, float] = field(default_factory=dict)
     experiences: list[dict[str, Any]] = field(default_factory=list)
     _transaction_log: list[dict[str, Any]] | None = field(default=None, init=False, repr=False)
+    decision_count: int = field(default=0, init=False)
+    learned_q_decision_count: int = field(default=0, init=False)
+    learned_q_state_visits: set[str] = field(default_factory=set, init=False, repr=False)
+    learned_q_state_keys: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 0.0 < self.learning_rate <= 1.0:
@@ -121,6 +125,14 @@ class TabularQPolicy:
     def act(self, observation: WorldObservation, rng: random.Random) -> AgentAction:
         state = self.state_key(observation)
         available = self.available_actions(observation)
+        state_prefix = f"{state}|"
+        has_learned_values = any(
+            f"{state_prefix}{self.action_key(action)}" in self.q_values for action in available
+        )
+        self.decision_count += 1
+        if has_learned_values:
+            self.learned_q_decision_count += 1
+            self.learned_q_state_visits.add(state)
         if rng.random() < self.exploration_rate:
             selected = rng.choice(available)
         else:
@@ -132,6 +144,37 @@ class TabularQPolicy:
                 [action for action, value in zip(available, values, strict=True) if value == best]
             )
         return selected
+
+    def export_learned_state(self) -> dict[str, Any]:
+        """Return an isolated copy of learned Q values, excluding episode memory."""
+        from copy import deepcopy
+
+        return {"q_values": deepcopy(self.q_values), "experiences": deepcopy(self.experiences)}
+
+    def load_learned_state(self, state: dict[str, Any]) -> None:
+        """Install an isolated Q table and disable updates for evaluation."""
+        from copy import deepcopy
+
+        q_values = state.get("q_values")
+        experiences = state.get("experiences")
+        if not isinstance(q_values, dict) or not isinstance(experiences, list):
+            raise ValueError("invalid learned policy state")
+        self.q_values = deepcopy(q_values)
+        self.experiences = []
+        self.learning_enabled = False
+        learned_states = {
+            str(item["observation_state"])
+            for item in experiences
+            if isinstance(item, dict) and "observation_state" in item
+        }
+        self.learned_q_state_keys = {
+            state_key
+            for state_key in learned_states
+            if any(key.startswith(f"{state_key}|") for key in self.q_values)
+        }
+        self.decision_count = 0
+        self.learned_q_decision_count = 0
+        self.learned_q_state_visits.clear()
 
     def learn(
         self,

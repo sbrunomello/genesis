@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import random
 from xml.etree import ElementTree
 
 import pytest
@@ -10,7 +11,9 @@ from genesis.cognitive_core import IndividualMemory, Observation
 from genesis.e03_cli import _reduce_world_events
 from genesis.experiments_goal03 import run_e03a, run_e03b, run_e03b_world
 from genesis.shared_world import SharedWorld, WorldConfig
+from genesis.tabular_policy import TabularQPolicy
 from genesis.tokenizer import ByteBPE
+from genesis.world_contracts import AgentAction, WorldObservation
 from scripts.plot_goal03_hardening import _render
 
 
@@ -178,6 +181,56 @@ def test_e03b_frozen_controls_receive_no_q_updates(tmp_path, monkeypatch) -> Non
     assert frozen["training"]["metrics"]["learning_update_events"] == 0
     assert all(value == 0 for value in frozen["evaluation"]["metrics"]["agent_q_entries"].values())
     assert frozen["evaluation"]["metrics"]["active_information_entries"] > 0
+
+
+def test_e03b_learned_q_state_is_loaded_before_evaluation_decision(monkeypatch) -> None:
+    import genesis.experiments_goal03 as experiments
+
+    original_execute = experiments._execute_e03b_world
+    observed: list[tuple[int, bool]] = []
+
+    def inspect_before_first_decision(world, scenario, condition, steps):
+        if world.config.exploration_rate == 0.0 and condition == "learned_silent":
+            observed.append(
+                (
+                    sum(len(agent.q_values) for agent in world.agents.values()),
+                    all(not agent.policy.learning_enabled for agent in world.agents.values()),
+                )
+            )
+        original_execute(world, scenario, condition, steps)
+
+    monkeypatch.setattr(experiments, "_execute_e03b_world", inspect_before_first_decision)
+    result = run_e03b_world(101, "learned_silent", steps=24, persist=False)
+    assert observed and observed[0][0] > 0 and observed[0][1]
+    metrics = result["evaluation"]["metrics"]
+    assert metrics["learned_q_state_decisions"] > 0
+    assert metrics["learned_q_state_coverage"] > 0.0
+    assert metrics["evaluation_exploration_rate"] == 0.0
+    assert metrics["learning_update_events"] == 0
+
+
+def test_tabular_policy_uses_loaded_preference_without_mutable_state_sharing() -> None:
+    policy = TabularQPolicy(0.25, 0.9, 0.0, learning_enabled=False)
+    observation = WorldObservation(
+        observer_id="agent-0",
+        step=0,
+        node="node-0",
+        neighbors=("node-3", "node-1"),
+        energy=5,
+        visible_resources=(),
+    )
+    state_key = policy.state_key(observation)
+    expected = AgentAction("move-right")
+    snapshot = {
+        "q_values": {f"{state_key}|{policy.action_key(expected)}": 3.0},
+        "experiences": [{"observation_state": state_key}],
+    }
+    policy.load_learned_state(snapshot)
+    snapshot["q_values"].clear()
+    assert policy.act(observation, random.Random(3)) == expected
+    assert policy.learned_q_decision_count == 1
+    assert policy.learned_q_state_visits == {state_key}
+    assert policy.q_values and policy.learning_enabled is False
 
 
 def test_checkpoint_tokenizer_validation_rejects_same_size_different_merges(tmp_path) -> None:

@@ -29,6 +29,7 @@ CONDITIONS = (
 )
 METRICS = (
     "resource_collected",
+    "resource_collected_after_change",
     "resource_collected_before_change",
     "resource_collected_after_change",
     "resource_used",
@@ -49,6 +50,12 @@ METRICS = (
     "invalid_messages_received",
     "message_payload_bytes",
     "message_virtual_energy_cost",
+    "policy_decisions",
+    "learned_q_state_decisions",
+    "learned_q_state_count",
+    "learned_q_states_visited",
+    "learned_q_state_coverage",
+    "evaluation_exploration_rate",
     "navigation_from_received_information",
     "collections_by_valid_message_receiver",
     "learning_update_events",
