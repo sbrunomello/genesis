@@ -204,7 +204,13 @@ def run_e03b(
         if index == discoverer or condition == "oracle":
             memory.observe(Observation("sensor:local", "resource", "located_at", target))
             events.append(
-                {"step": 0, "type": "observation", "agent": memory.owner_id, "location": target}
+                {
+                    "step": 0,
+                    "type": "observation",
+                    "agent": memory.owner_id,
+                    "location": target,
+                    "payload": {"subject": "resource", "relation": "located_at", "value": target},
+                }
             )
     if condition in {"useful", "random"}:
         for receiver_index, receiver in enumerate(memories):
@@ -220,6 +226,12 @@ def run_e03b(
                         "sender": memories[discoverer].owner_id,
                         "receiver": receiver.owner_id,
                         "content": "resource location",
+                        "payload": {
+                            "subject": "resource",
+                            "relation": "located_at",
+                            "value": target,
+                        },
+                        "virtual_cost": 1,
                     }
                 )
             else:
@@ -236,6 +248,12 @@ def run_e03b(
                         "sender": memories[discoverer].owner_id,
                         "receiver": receiver.owner_id,
                         "content": "random location",
+                        "payload": {
+                            "subject": "resource",
+                            "relation": "located_at",
+                            "value": decoy,
+                        },
+                        "virtual_cost": 1,
                     }
                 )
         energy[discoverer] -= agents - 1

@@ -83,11 +83,20 @@ def _view(path: Path) -> None:
 
     def render() -> None:
         canvas.delete("all")
-        agent_locations: dict[str, str] = {}
+        agent_locations = {agent_id: f"node-{index}" for index, agent_id in enumerate(agent_ids)}
+        agent_energy = {agent_id: 10 for agent_id in agent_ids}
+        visible_memories: dict[str, list[dict[str, Any]]] = {agent_id: [] for agent_id in agent_ids}
         visible = events[: cursor["value"]]
         for event in visible:
             if event["type"] == "action":
                 agent_locations[event["agent"]] = event["location"]
+                agent_energy[event["agent"]] = int(event["energy"])
+            elif event["type"] == "observation":
+                visible_memories[event["agent"]].append(event["payload"])
+            elif event["type"] == "message":
+                if event["sender"]:
+                    agent_energy[event["sender"]] -= int(event.get("virtual_cost", 0))
+                visible_memories[event["receiver"]].append(event["payload"])
         xs = [160 + i * 180 for i in range(max(2, int(result["agents"])))]
         for i, x in enumerate(xs):
             canvas.create_oval(x - 28, 85, x + 28, 141, outline="#8191a8", width=2)
@@ -103,9 +112,6 @@ def _view(path: Path) -> None:
             summary = json.dumps(item, ensure_ascii=False, sort_keys=True)
             feed.insert(tk.END, summary)
         agent_id = selected_agent.get()
-        individual: dict[str, Any] = next(
-            (row for row in result.get("individuals", []) if row.get("id") == agent_id), {}
-        )
         history = [
             event
             for event in visible
@@ -113,14 +119,9 @@ def _view(path: Path) -> None:
         ]
         detail.configure(state="normal")
         detail.delete("1.0", tk.END)
-        detail.insert(
-            tk.END, f"ID: {agent_id}\nPosition: {individual.get('position', 'not recorded')}\n"
-        )
-        detail.insert(
-            tk.END, f"Virtual energy: {individual.get('energy', 'not recorded')}\n\nMemories\n"
-        )
-        memories = individual.get("memories", [])
-        for memory in memories:
+        detail.insert(tk.END, f"ID: {agent_id}\nPosition: {agent_locations[agent_id]}\n")
+        detail.insert(tk.END, f"Virtual energy: {agent_energy[agent_id]}\n\nMemories\n")
+        for memory in visible_memories[agent_id]:
             detail.insert(
                 tk.END, f"{memory.get('subject')} {memory.get('relation')} {memory.get('value')}\n"
             )
@@ -131,11 +132,15 @@ def _view(path: Path) -> None:
         resource_capacity = int(result.get("resource_collected", 0)) + int(
             result.get("resource_remaining", 0)
         )
+        collected_so_far = sum(
+            event.get("action") == "collect" and event.get("success") is True for event in visible
+        )
+        messages_so_far = sum(event.get("type") == "message" for event in visible)
         status.config(
             text=(
                 f"Step {cursor['step']} · {cursor['value']} events · "
-                f"{result['message_count']} messages · "
-                f"collected {result['resource_collected']}/{resource_capacity}"
+                f"{messages_so_far} messages · "
+                f"collected {collected_so_far}/{resource_capacity}"
             )
         )
 

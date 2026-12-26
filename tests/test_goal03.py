@@ -49,6 +49,8 @@ def test_e03b_communication_intervention_changes_shared_access(
     assert all(
         "memories" in individual and "energy" in individual for individual in result["individuals"]
     )
+    messages = [event for event in result["events"] if event["type"] == "message"]
+    assert all({"subject", "relation", "value"} <= event["payload"].keys() for event in messages)
 
 
 def test_e03b_persistence_refuses_overwrite(tmp_path, monkeypatch) -> None:
