@@ -1,5 +1,11 @@
 # Research log
 
+## 2026-12-26 — Format-version-2 live UI persistence verification
+
+**Interface observation.** After policy/environment decoupling, launched the current SharedWorld live Tk interface with seed 41 and a five-step limit. The displayed graph, resource marker, agents, step feed, energy, selected profile, Q state-action count and experience count were present. Clicking “Advance one step” advanced the actual world by one step and showed the complete step event batch. Clicking “Save snapshot” produced a version-2 snapshot at step 1.
+
+**Persistence observation.** The actual UI snapshot used run ID `world-20261226T062844Z-362e3c8e`; its manifest records commit `0122e0ca368bd0e461a8b575c0b8081ea22c72ea`, clean worktree, seed 41 and a valid SHA-256 hash. The CLI resumed it for one step into a distinct snapshot. The resumed artifact reached step 2 with the same run ID, commit, and valid hash. Both snapshots and manifests are archived under `results/evidence/goal-03/shared-world-live-ui/world-20261226T062844Z-362e3c8e/`. The screenshot was genuinely captured in the conversation UI, but the available interface did not provide a supported export path into the evidence directory.
+
 ## 2026-12-26 — Policy and environment decoupling
 
 **Architecture observation.** A source review found that the first SharedWorld implementation placed Q action selection and updates directly in the simulation engine. This was an implementation boundary defect relative to the project policy that simulation must remain independent from model architecture.
@@ -25,6 +31,8 @@
 **Evidence-backup check.** Added a two-command external-copy workflow that refuses overwrite and source/destination overlap, copies through a temporary sibling directory, and verifies each source/target hash before atomic publication. The separate `verify` command checks every manifest entry. A local temporary destination outside the repository copied and re-verified all 310 Goal 03 evidence files (1,683,868 source bytes). This proves the copy/verification path; the temporary directory is not a durable external-drive backup. A durable target still depends on the owner's preferred mounted or cloud-synced destination.
 
 After the final benchmark artifacts were added, the copy and independent `verify` command were repeated against all 322 current Goal 03 evidence files. Both commands passed in a second external-to-repository temporary directory. These temporary validation copies are not represented as durable backups.
+
+A further temporary copy and independent verification, after the format-version-2 UI snapshots were archived, passed for 338 evidence files. The connected Drive search found no folder matching `GENESIS` or `GENESIS backup`; the available removable `E:` volume still reports no filesystem or capacity. No durable backup destination has been identified.
 
 **Deterministic validation.** Snapshot-resume tests include pending message delivery and compare the resumed document after five steps with an uninterrupted run. Sensor visibility, owner-scoped receipt, simultaneous resource scarcity, configuration bounds, hash corruption, CLI run identity, and the live-view event stream each have focused tests. Ruff and MyPy passed; after a test assertion correction, the full local suite passed 43 tests. Multi-rule seed runs and initial CPU/memory benchmark results remain pending.
 
