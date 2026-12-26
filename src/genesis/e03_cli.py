@@ -44,6 +44,7 @@ def main() -> None:
     live.add_argument("--seed", type=int, default=29)
     live.add_argument("--agents", type=int, default=4)
     live.add_argument("--max-steps", type=int, default=100)
+    live.add_argument("--snapshot", type=Path, default=Path("results/live-world.json"))
     resume = commands.add_parser("resume", help="resume a saved shared-world execution")
     resume.add_argument("snapshot", type=Path)
     resume.add_argument("--steps", type=int, default=10, help="additional steps to execute")
@@ -93,7 +94,7 @@ def main() -> None:
                 max_steps=args.max_steps,
             )
         )
-        _view_document(live_world.to_document(), live_world=live_world)
+        _view_document(live_world.to_document(), live_world=live_world, snapshot_base=args.snapshot)
         return
     else:
         _view(args.result)
@@ -107,7 +108,11 @@ def _view(path: Path) -> None:
     _view_document(document.get("result", document))
 
 
-def _view_document(document: dict[str, Any], live_world: SharedWorld | None = None) -> None:
+def _view_document(
+    document: dict[str, Any],
+    live_world: SharedWorld | None = None,
+    snapshot_base: Path | None = None,
+) -> None:
     """Render persisted events or advance a live world only through user controls."""
     result = _normalize_world_document(document)
     events = result["events"]
@@ -250,6 +255,17 @@ def _view_document(document: dict[str, Any], live_world: SharedWorld | None = No
         detail.delete("1.0", tk.END)
         detail.insert(tk.END, f"ID: {agent_id}\nPosition: {agent_locations[agent_id]}\n")
         detail.insert(tk.END, f"Virtual energy: {agent_energy[agent_id]}\n\nMemories\n")
+        if live_world is not None:
+            q_entries = len(live_world.agents[agent_id].q_values)
+            experience_count = len(live_world.agents[agent_id].experiences)
+        else:
+            q_entries = int(result.get("agent_q_entries", {}).get(agent_id, 0))
+            experience_count = int(result.get("agent_experience_counts", {}).get(agent_id, 0))
+        detail.insert(
+            tk.END,
+            f"\nLearning state\nQ state-actions: {q_entries}\n"
+            f"Recorded experiences: {experience_count}\n",
+        )
         for memory in visible_memories[agent_id]:
             detail.insert(
                 tk.END, f"{memory.get('subject')} {memory.get('relation')} {memory.get('value')}\n"
@@ -314,6 +330,29 @@ def _view_document(document: dict[str, Any], live_world: SharedWorld | None = No
 
     ttk.Button(controls, text="Start", command=start).pack(side="left")
     ttk.Button(controls, text="Pause", command=pause).pack(side="left", padx=8)
+
+    def save_snapshot() -> None:
+        if live_world is None or snapshot_base is None:
+            return
+        candidate = snapshot_base
+        suffix = 1
+        while (
+            candidate.exists()
+            or candidate.with_suffix(candidate.suffix + ".manifest.json").exists()
+        ):
+            candidate = snapshot_base.with_name(
+                f"{snapshot_base.stem}-step-{live_world.step_index}-{suffix}{snapshot_base.suffix}"
+            )
+            suffix += 1
+        try:
+            live_world.save_snapshot(candidate)
+        except OSError as error:
+            status.config(text=f"Snapshot save failed · {error}")
+        else:
+            status.config(text=f"Snapshot saved · {candidate} · run {live_world.run_id}")
+
+    if live_world is not None:
+        ttk.Button(controls, text="Save snapshot", command=save_snapshot).pack(side="left", padx=8)
     render()
     root.mainloop()
 
@@ -328,6 +367,12 @@ def _normalize_world_document(document: dict[str, Any]) -> dict[str, Any]:
         "condition": "shared world · learned individual policies",
         "agents": len(config["agent_ids"]),
         "agent_ids": config["agent_ids"],
+        "agent_q_entries": {
+            agent_id: len(agent["q_values"]) for agent_id, agent in document["agents"].items()
+        },
+        "agent_experience_counts": {
+            agent_id: len(agent["experiences"]) for agent_id, agent in document["agents"].items()
+        },
         "initial_agent_nodes": document.get("initial_agent_nodes", {}),
         "initial_resource_location": config["resource_sites"][0][1],
         "resource_location": next(iter(document["resource_state"].values()))["node"],
