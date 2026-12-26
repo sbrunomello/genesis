@@ -319,11 +319,7 @@ class SharedWorld:
                 "policy": policy_state,
             }
         rngs = {
-            "environment": self.environment_rng.getstate(),
-            "intervention": self.intervention_rng.getstate(),
             "communication": self.communication_rng.getstate(),
-            "conflict": self.conflict_rng.getstate(),
-            "legacy": self.rng.getstate(),
             "policies": {agent_id: rng.getstate() for agent_id, rng in self.policy_rngs.items()},
         }
         return {
@@ -384,11 +380,7 @@ class SharedWorld:
         self._pending_transitions = checkpoint["pending_transitions"]
         del self.events[checkpoint["events_length"] :]
         rngs = checkpoint["rngs"]
-        self.environment_rng.setstate(rngs["environment"])
-        self.intervention_rng.setstate(rngs["intervention"])
         self.communication_rng.setstate(rngs["communication"])
-        self.conflict_rng.setstate(rngs["conflict"])
-        self.rng.setstate(rngs["legacy"])
         for agent_id, state in rngs["policies"].items():
             self.policy_rngs[agent_id].setstate(state)
 
