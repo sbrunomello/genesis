@@ -47,31 +47,54 @@ class IndividualMemory:
     semantic: dict[tuple[str, str], Observation] = field(default_factory=dict)
     contradictions: dict[tuple[str, str], list[Observation]] = field(default_factory=dict)
     max_episodes: int = 4096
+    max_semantic_facts: int = 1024
+    max_contradictions_per_fact: int = 16
     legacy_receive_overwrite: bool = False
 
     def __post_init__(self) -> None:
-        if not self.owner_id.strip() or self.max_episodes < 1:
-            raise ValueError("memory owner and positive episode capacity are required")
+        if (
+            not self.owner_id.strip()
+            or min(self.max_episodes, self.max_semantic_facts, self.max_contradictions_per_fact) < 1
+        ):
+            raise ValueError("memory owner and positive retention capacities are required")
 
-    def observe(self, item: Observation) -> None:
+    def observe(self, item: Observation, at_step: int | None = None) -> None:
+        """Keep a current evidence winner without discarding historical observations."""
         if len(self.episodes) >= self.max_episodes:
             self.episodes.pop(0)
         self.episodes.append(item)
+        as_of = at_step if at_step is not None else item.received_step or item.observed_step
         key = (item.subject, item.relation)
         if self.legacy_receive_overwrite:
+            if key not in self.semantic and len(self.semantic) >= self.max_semantic_facts:
+                oldest = next(iter(self.semantic))
+                del self.semantic[oldest]
+                self.contradictions.pop(oldest, None)
             self.semantic[key] = item
             return
         current = self.semantic.get(key)
         if current is None:
+            if len(self.semantic) >= self.max_semantic_facts:
+                oldest = next(iter(self.semantic))
+                del self.semantic[oldest]
+                self.contradictions.pop(oldest, None)
             self.semantic[key] = item
             return
         if current.value == item.value:
-            if _evidence_rank(item) > _evidence_rank(current):
+            if _evidence_rank(item, as_of) > _evidence_rank(current, as_of):
                 self.semantic[key] = item
             return
         self.contradictions.setdefault(key, []).append(item)
-        if _evidence_rank(item) > _evidence_rank(current):
+        if len(self.contradictions[key]) > self.max_contradictions_per_fact:
+            del self.contradictions[key][
+                : len(self.contradictions[key]) - self.max_contradictions_per_fact
+            ]
+        if _evidence_rank(item, as_of) > _evidence_rank(current, as_of):
             self.contradictions[key].append(current)
+            if len(self.contradictions[key]) > self.max_contradictions_per_fact:
+                del self.contradictions[key][
+                    : len(self.contradictions[key]) - self.max_contradictions_per_fact
+                ]
             self.semantic[key] = item
 
     def query(
@@ -109,7 +132,10 @@ class IndividualMemory:
             direct=False,
             provenance=tuple(dict.fromkeys((*item.provenance, authorized_sender))),
         )
-        self.observe(received)
+        self.observe(
+            received,
+            at_step=received_step if received_step is not None else received.received_step,
+        )
         if self.legacy_receive_overwrite:
             self.semantic[(received.subject, received.relation)] = received
 
@@ -117,6 +143,8 @@ class IndividualMemory:
         return {
             "owner_id": self.owner_id,
             "max_episodes": self.max_episodes,
+            "max_semantic_facts": self.max_semantic_facts,
+            "max_contradictions_per_fact": self.max_contradictions_per_fact,
             "legacy_receive_overwrite": self.legacy_receive_overwrite,
             "episodes": [asdict(item) for item in self.episodes],
             "semantic": [asdict(item) for _, item in sorted(self.semantic.items())],
@@ -131,15 +159,18 @@ class IndividualMemory:
         memory = cls(
             str(document["owner_id"]),
             max_episodes=int(document.get("max_episodes", 4096)),
+            max_semantic_facts=int(document.get("max_semantic_facts", 1024)),
+            max_contradictions_per_fact=int(document.get("max_contradictions_per_fact", 16)),
             legacy_receive_overwrite=bool(document.get("legacy_receive_overwrite", False)),
         )
         for raw in document.get("episodes", []):
             memory.observe(_observation_from_document(raw))
         if "semantic" in document:
-            memory.semantic = {
+            serialized_semantic = {
                 (item.subject, item.relation): item
                 for item in (_observation_from_document(raw) for raw in document["semantic"])
             }
+            memory.semantic = dict(list(serialized_semantic.items())[-memory.max_semantic_facts :])
         raw_contradictions = document.get("contradictions", {})
         if isinstance(raw_contradictions, dict):
             for key, items in raw_contradictions.items():
@@ -147,11 +178,16 @@ class IndividualMemory:
                 memory.contradictions[(subject, relation)] = [
                     _observation_from_document(raw) for raw in items
                 ]
+                memory.contradictions[(subject, relation)] = memory.contradictions[
+                    (subject, relation)
+                ][-memory.max_contradictions_per_fact :]
         return memory
 
 
-def _evidence_rank(item: Observation) -> tuple[int, int, float, int]:
+def _evidence_rank(item: Observation, at_step: int) -> tuple[int, int, int, float, int]:
+    active = item.valid_until_step is None or at_step <= item.valid_until_step
     return (
+        int(active),
         item.observed_step,
         int(item.direct),
         item.confidence,

@@ -10,16 +10,16 @@ import random
 import subprocess
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from genesis.cognitive_core import IndividualMemory, Observation
 from genesis.tabular_policy import IndividualPolicy, TabularQPolicy
 from genesis.world_contracts import AgentAction, KnownFact, VisibleResource, WorldObservation
 
-SNAPSHOT_VERSION = 3
+SNAPSHOT_VERSION = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,17 +42,31 @@ class WorldConfig:
     resource_regeneration_units: int = 1
     knowledge_ttl_steps: int = 12
     max_memory_episodes: int = 4096
+    max_memory_facts: int = 1024
+    max_contradictions_per_fact: int = 16
+    max_policy_experiences: int = 4096
+    max_q_entries: int = 16_384
+    max_inventory_units_per_resource: int = 1000
+    max_event_records: int = 2_000_000
     max_message_bytes: int = 512
-    communication_enabled: bool = True
+    communication_mode: str = "autonomous"
+    communication_enabled: bool | None = None
     message_content_intervention: str = "truthful"
     authorized_communication_pairs: tuple[tuple[str, str], ...] = ()
     conflict_resolution: str = "stable_id"
-    information_transfer_reward: float = 0.25
     learning_rate: float = 0.25
     discount_factor: float = 0.9
     exploration_rate: float = 0.15
 
     def __post_init__(self) -> None:
+        if self.communication_enabled is not None:
+            object.__setattr__(
+                self,
+                "communication_mode",
+                "autonomous" if self.communication_enabled else "disabled",
+            )
+        if self.communication_mode not in {"disabled", "autonomous", "controlled"}:
+            raise ValueError("communication_mode must be disabled, autonomous, or controlled")
         if self.seed < 0 or not 3 <= len(self.nodes) <= 64:
             raise ValueError("seed must be non-negative and nodes must contain 3..64 entries")
         if len(set(self.nodes)) != len(self.nodes) or any(not item.strip() for item in self.nodes):
@@ -92,7 +106,19 @@ class WorldConfig:
             or not 1 <= self.resource_regeneration_units <= 1000
         ):
             raise ValueError("resource regeneration settings are invalid")
-        if not 1 <= self.knowledge_ttl_steps <= 100_000 or self.max_memory_episodes < 1:
+        if (
+            not 1 <= self.knowledge_ttl_steps <= 100_000
+            or min(
+                self.max_memory_episodes,
+                self.max_memory_facts,
+                self.max_contradictions_per_fact,
+                self.max_policy_experiences,
+                self.max_q_entries,
+                self.max_inventory_units_per_resource,
+                self.max_event_records,
+            )
+            < 1
+        ):
             raise ValueError("knowledge validity and memory bounds are invalid")
         if not 16 <= self.max_message_bytes <= 4096:
             raise ValueError("max_message_bytes must be in 16..4096")
@@ -104,8 +130,6 @@ class WorldConfig:
             raise ValueError("unsupported message content intervention")
         if self.conflict_resolution not in {"stable_id", "seeded_random"}:
             raise ValueError("unsupported conflict resolution")
-        if self.information_transfer_reward < 0:
-            raise ValueError("information transfer reward must be non-negative")
         allowed = set(self.agent_ids)
         pairs = set(self.authorized_communication_pairs)
         if (
@@ -186,13 +210,19 @@ class SharedWorld:
                 if config.starting_nodes
                 else config.nodes[index % len(config.nodes)],
                 config.initial_energy,
-                IndividualMemory(agent_id, max_episodes=config.max_memory_episodes),
+                IndividualMemory(
+                    agent_id,
+                    max_episodes=config.max_memory_episodes,
+                    max_semantic_facts=config.max_memory_facts,
+                    max_contradictions_per_fact=config.max_contradictions_per_fact,
+                ),
                 (policy_factory or _default_policy)(agent_id, config),
             )
             for index, agent_id in enumerate(config.agent_ids)
         }
         self.events: list[dict[str, Any]] = []
         self._pending_messages: list[dict[str, Any]] = []
+        self._pending_transitions: dict[str, tuple[WorldObservation, AgentAction, float]] = {}
 
     def sensor_view(self, agent_id: str) -> WorldObservation:
         """Return only the selected agent's local sensor reading."""
@@ -214,7 +244,9 @@ class SharedWorld:
         authorized_recipients = tuple(
             other_id
             for other_id in self.config.agent_ids
-            if other_id != agent_id and self._communication_authorized(agent_id, other_id)
+            if self.config.communication_mode == "autonomous"
+            and other_id != agent_id
+            and self._communication_authorized(agent_id, other_id)
         )
         return WorldObservation(
             agent_id,
@@ -238,76 +270,383 @@ class SharedWorld:
             return (sender_id, receiver_id) in self.config.authorized_communication_pairs
         return sender_id != receiver_id
 
-    def step(self, actions: dict[str, AgentAction] | None = None) -> list[dict[str, Any]]:
-        """Resolve one simultaneous action round and learn from its consequences."""
+    def step(
+        self,
+        actions: dict[str, AgentAction] | None = None,
+        *,
+        controlled_communication: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Run one atomic round; learn against the next decision-time observation."""
         if self.step_index >= self.config.max_steps:
             raise RuntimeError("world reached configured max_steps")
-        if actions is not None and set(actions) - self.agents.keys():
-            raise ValueError("actions contain an unknown agent identifier")
+        event_bound = (
+            len(self.agents) * (len(self.resource_state) + 5) + 2 * len(self.resource_state) + 4
+        )
+        if len(self.events) + event_bound > self.config.max_event_records:
+            raise RuntimeError("configured world event retention limit would be exceeded")
+        if actions is not None:
+            self._validate_action_map(actions, controlled_communication, preflight=True)
         start = len(self.events)
-        observations = {agent_id: self.sensor_view(agent_id) for agent_id in self.agents}
-        for agent_id, observation in observations.items():
+        observations = self._prepare_decision_state()
+        if self._pending_transitions:
+            for agent_id, (
+                previous,
+                prior_action,
+                prior_reward,
+            ) in self._pending_transitions.items():
+                policy = self.agents[agent_id].policy
+                before_q_entries = len(self.agents[agent_id].q_values)
+                before_experiences = len(self.agents[agent_id].experiences)
+                policy.learn(
+                    previous, prior_action, prior_reward, observations[agent_id], self.step_index
+                )
+                if isinstance(policy, TabularQPolicy) and policy.learning_enabled:
+                    self.events.append(
+                        {
+                            "step": self.step_index,
+                            "type": "learning_update",
+                            "agent": agent_id,
+                            "q_entries": len(policy.q_values),
+                            "experience_count": len(policy.experiences),
+                            "q_entries_before": before_q_entries,
+                            "experience_count_before": before_experiences,
+                        }
+                    )
+            self._pending_transitions.clear()
+        chosen = {
+            agent_id: (
+                actions[agent_id]
+                if actions is not None and agent_id in actions
+                else agent.policy.act(observations[agent_id], self.policy_rngs[agent_id])
+            )
+            for agent_id, agent in self.agents.items()
+        }
+        self._validate_action_map(chosen, controlled_communication, preflight=False)
+        reward = {agent_id: -0.01 for agent_id in self.agents}
+        resource_delta: dict[str, int] = {}
+        transition_actions: dict[str, AgentAction] = {}
+        for agent_id in sorted(chosen):
+            action = chosen[agent_id]
             agent = self.agents[agent_id]
-            for resource in observation.visible_resources:
-                for relation, value in (
-                    ("located_at", observation.node),
-                    ("units", str(resource.units)),
+            observation = observations[agent_id]
+            event: dict[str, Any] = {
+                "step": self.step_index,
+                "type": "action",
+                "agent": agent_id,
+                "action": action.kind,
+                "node": agent.node,
+                "energy": agent.energy,
+                "success": False,
+                "failure_reason": None,
+            }
+            canonical_fact = (
+                self._canonical_fact(agent_id, action.observation)
+                if action.observation is not None
+                else None
+            )
+            if action.kind in {"move-left", "move-right", "navigate"}:
+                if agent.energy < self.config.movement_cost:
+                    event["failure_reason"] = "insufficient_energy"
+                else:
+                    if action.kind == "move-left":
+                        delta = -1
+                    elif action.kind == "move-right":
+                        delta = 1
+                    else:
+                        assert canonical_fact is not None
+                        target_index = self.config.nodes.index(canonical_fact.value)
+                        right = (target_index - self.config.nodes.index(agent.node)) % len(
+                            self.config.nodes
+                        )
+                        delta = 1 if right <= len(self.config.nodes) // 2 else -1
+                    current = self.config.nodes.index(agent.node)
+                    agent.node = self.config.nodes[(current + delta) % len(self.config.nodes)]
+                    agent.energy -= self.config.movement_cost
+                    event.update(
+                        node=agent.node,
+                        energy=agent.energy,
+                        success=True,
+                        virtual_cost=self.config.movement_cost,
+                    )
+                    if action.kind == "navigate" and canonical_fact is not None:
+                        event.update(
+                            knowledge_source=canonical_fact.source,
+                            knowledge_sender=canonical_fact.source_agent,
+                            knowledge_observed_step=canonical_fact.observed_step,
+                            knowledge_received_step=canonical_fact.received_step,
+                            knowledge_valid_until_step=canonical_fact.valid_until_step,
+                            knowledge_provenance=list(canonical_fact.provenance),
+                        )
+            elif action.kind == "collect":
+                assert action.target is not None
+                target = self.resource_state[action.target]
+                local = any(
+                    item.resource_id == action.target for item in observation.visible_resources
+                )
+                if agent.energy < self.config.collection_cost:
+                    event["failure_reason"] = "insufficient_energy"
+                elif not local or int(target["units"]) - resource_delta.get(action.target, 0) <= 0:
+                    event["failure_reason"] = "resource_unavailable"
+                elif (
+                    agent.inventory.get(action.target, 0)
+                    >= self.config.max_inventory_units_per_resource
                 ):
-                    item = Observation(
+                    event["failure_reason"] = "inventory_capacity"
+                else:
+                    resource_delta[action.target] = resource_delta.get(action.target, 0) + 1
+                    agent.energy -= self.config.collection_cost
+                    agent.inventory[action.target] = agent.inventory.get(action.target, 0) + 1
+                    reward[agent_id] = 1.0
+                    event.update(
+                        success=True,
+                        resource=action.target,
+                        energy=agent.energy,
+                        virtual_cost=self.config.collection_cost,
+                    )
+            elif action.kind == "use":
+                assert action.target is not None
+                amount = agent.inventory.get(action.target, 0)
+                if amount <= 0:
+                    event["failure_reason"] = "inventory_empty"
+                elif agent.energy >= self.config.energy_capacity:
+                    event["failure_reason"] = "energy_full"
+                else:
+                    agent.inventory[action.target] = amount - 1
+                    agent.energy = min(
+                        self.config.energy_capacity, agent.energy + self.config.resource_energy_gain
+                    )
+                    reward[agent_id] = 0.5
+                    event.update(
+                        success=True,
+                        resource=action.target,
+                        energy=agent.energy,
+                        virtual_cost=0,
+                        resource_energy_gain=self.config.resource_energy_gain,
+                    )
+                    self.events.append(
+                        {
+                            "step": self.step_index,
+                            "type": "resource_used",
+                            "agent": agent_id,
+                            "resource": action.target,
+                            "units": 1,
+                            "energy_gained": self.config.resource_energy_gain,
+                        }
+                    )
+            elif action.kind == "communicate":
+                assert action.target is not None and canonical_fact is not None
+                if agent.energy < self.config.communication_cost:
+                    event["failure_reason"] = "insufficient_energy"
+                else:
+                    outgoing = self._intervene_on_payload(canonical_fact)
+                    encoded = _json_compatible(asdict(outgoing))
+                    payload_bytes = len(json.dumps(encoded, sort_keys=True).encode("utf-8"))
+                    if payload_bytes > self.config.max_message_bytes:
+                        event["failure_reason"] = "payload_too_large_after_intervention"
+                    else:
+                        agent.energy -= self.config.communication_cost
+                        self._pending_messages.append(
+                            {"sender": agent_id, "receiver": action.target, "observation": encoded}
+                        )
+                        mode = (
+                            "controlled_intervention" if controlled_communication else "autonomous"
+                        )
+                        self.events.append(
+                            {
+                                "step": self.step_index,
+                                "type": "message_sent",
+                                "sender": agent_id,
+                                "receiver": action.target,
+                                "payload": encoded,
+                                "payload_bytes": payload_bytes,
+                                "virtual_cost": self.config.communication_cost,
+                                "communication_mode": mode,
+                            }
+                        )
+                        event.update(
+                            success=True,
+                            receiver=action.target,
+                            payload=encoded,
+                            energy=agent.energy,
+                            communication_mode=mode,
+                        )
+            else:
+                event["success"] = True
+            transition_actions[agent_id] = action
+            self.events.append(event)
+        for item in self.events[start:]:
+            if (
+                item.get("type") == "action"
+                and item.get("action") == "collect"
+                and item.get("success") is True
+            ):
+                self.events.append(
+                    {
+                        "step": self.step_index,
+                        "type": "resource_collected",
+                        "agent": item["agent"],
+                        "resource": item["resource"],
+                        "units": 1,
+                        "remaining": int(self.resource_state[item["resource"]]["units"])
+                        - resource_delta[item["resource"]],
+                    }
+                )
+        for resource_id, collected in resource_delta.items():
+            self.resource_state[resource_id]["units"] = max(
+                0, int(self.resource_state[resource_id]["units"]) - collected
+            )
+        for resource_id, collected in resource_delta.items():
+            self.events.append(
+                {
+                    "step": self.step_index,
+                    "type": "resource_collection_batch",
+                    "resource": resource_id,
+                    "units": collected,
+                    "remaining": int(self.resource_state[resource_id]["units"]),
+                }
+            )
+        self._pending_transitions = {
+            agent_id: (observations[agent_id], transition_actions[agent_id], reward[agent_id])
+            for agent_id in self.agents
+        }
+        self.step_index += 1
+        if self.step_index == self.config.max_steps:
+            terminal = {
+                agent_id: replace(self.sensor_view(agent_id), step=self.step_index, terminal=True)
+                for agent_id in self.agents
+            }
+            for agent_id, (
+                previous,
+                prior_action,
+                prior_reward,
+            ) in self._pending_transitions.items():
+                policy = self.agents[agent_id].policy
+                before_q_entries = len(self.agents[agent_id].q_values)
+                before_experiences = len(self.agents[agent_id].experiences)
+                policy.learn(
+                    previous, prior_action, prior_reward, terminal[agent_id], self.step_index
+                )
+                if isinstance(policy, TabularQPolicy) and policy.learning_enabled:
+                    self.events.append(
+                        {
+                            "step": self.step_index,
+                            "type": "learning_update",
+                            "agent": agent_id,
+                            "q_entries": len(policy.q_values),
+                            "experience_count": len(policy.experiences),
+                            "q_entries_before": before_q_entries,
+                            "experience_count_before": before_experiences,
+                            "terminal": True,
+                        }
+                    )
+            self._pending_transitions.clear()
+        return self.events[start:]
+
+    def _prepare_decision_state(self) -> dict[str, WorldObservation]:
+        if (
+            self.config.resource_regeneration_interval > 0
+            and self.step_index > 0
+            and self.step_index % self.config.resource_regeneration_interval == 0
+        ):
+            for resource_id, state in self.resource_state.items():
+                previous = int(state["units"])
+                current = min(1000, previous + self.config.resource_regeneration_units)
+                state["units"] = current
+                if current > previous:
+                    self.events.append(
+                        {
+                            "step": self.step_index,
+                            "type": "resource_regenerated",
+                            "resource": resource_id,
+                            "units": current - previous,
+                            "capacity_added": current - previous,
+                            "remaining": current,
+                        }
+                    )
+        for message in self._pending_messages:
+            receiver_id = str(message["receiver"])
+            sender_id = str(message["sender"])
+            fact_data = message["observation"]
+            fact = Observation(**fact_data)
+            expired = fact.valid_until_step is not None and self.step_index > fact.valid_until_step
+            if not expired:
+                self.agents[receiver_id].memory.receive(fact, sender_id, self.step_index)
+            else:
+                self.agents[receiver_id].memory.observe(
+                    replace(
+                        fact, received_step=self.step_index, source_agent=sender_id, direct=False
+                    ),
+                    at_step=self.step_index,
+                )
+            self.events.append(
+                {
+                    "step": self.step_index,
+                    "type": "message_received",
+                    "sender": sender_id,
+                    "receiver": receiver_id,
+                    "payload": fact_data,
+                    "valid": not expired,
+                    "invalid_reason": "expired" if expired else None,
+                }
+            )
+        self._pending_messages.clear()
+        for agent_id, agent in self.agents.items():
+            for resource_id, state in sorted(self.resource_state.items()):
+                if state["node"] != agent.node or int(state["units"]) <= 0:
+                    continue
+                observed_facts: list[Observation] = []
+                for relation, value in (("located_at", agent.node), ("units", str(state["units"]))):
+                    fact = Observation(
                         "sensor:local",
-                        resource.resource_id,
+                        resource_id,
                         relation,
                         value,
                         observed_step=self.step_index,
+                        received_step=self.step_index,
                         observer_id=agent_id,
+                        direct=True,
+                        provenance=(agent_id,),
                         valid_until_step=self.step_index + self.config.knowledge_ttl_steps,
                     )
-                    agent.memory.observe(item)
+                    agent.memory.observe(fact, at_step=self.step_index)
+                    observed_facts.append(fact)
                 self.events.append(
                     {
                         "step": self.step_index,
                         "type": "observation",
                         "agent": agent_id,
-                        "node": observation.node,
-                        "resource": resource.resource_id,
-                        "units": resource.units,
+                        "node": agent.node,
+                        "resource": resource_id,
+                        "units": int(state["units"]),
+                        "payload": _json_compatible([asdict(item) for item in observed_facts]),
                     }
                 )
-        for message in self._pending_messages:
-            receiver = self.agents[str(message["receiver"])]
-            fact_data = message["observation"]
-            receiver.memory.receive(
-                Observation(**fact_data), str(message["sender"]), received_step=self.step_index
-            )
-            self.events.append(
-                {
-                    "step": self.step_index,
-                    "type": "message_received",
-                    "sender": message["sender"],
-                    "receiver": message["receiver"],
-                    "payload": fact_data,
-                }
-            )
-        self._pending_messages.clear()
-        observations = {agent_id: self.sensor_view(agent_id) for agent_id in self.agents}
-        chosen = {
-            agent_id: (
-                actions[agent_id]
-                if actions is not None and agent_id in actions
-                else self.agents[agent_id].policy.act(observation, self.policy_rngs[agent_id])
-            )
-            for agent_id, observation in observations.items()
-        }
-        resource_delta: dict[str, int] = {}
-        collected_by_agent: dict[str, str] = {}
-        reward: dict[str, float] = {agent_id: -0.01 for agent_id in self.agents}
-        resolution_order = sorted(chosen)
-        if self.config.conflict_resolution == "seeded_random":
-            self.conflict_rng.shuffle(resolution_order)
-        for agent_id in resolution_order:
-            action = chosen[agent_id]
-            agent = self.agents[agent_id]
-            observation = observations[agent_id]
+        return {agent_id: self.sensor_view(agent_id) for agent_id in self.agents}
+
+    def _canonical_fact(self, agent_id: str, requested: Observation | None) -> Observation | None:
+        if requested is None:
+            return None
+        candidates = [
+            fact
+            for fact, active in self.agents[agent_id].memory.current_entries(self.step_index)
+            if active
+            and (fact.subject, fact.relation, fact.value)
+            == (requested.subject, requested.relation, requested.value)
+        ]
+        return candidates[0] if candidates else None
+
+    def _validate_action_map(
+        self,
+        actions: dict[str, AgentAction],
+        controlled_communication: bool,
+        *,
+        preflight: bool,
+    ) -> None:
+        if set(actions) - self.agents.keys():
+            raise ValueError("actions contain an unknown agent identifier")
+        for agent_id, action in actions.items():
+            if not isinstance(action, AgentAction):
+                raise ValueError("actions must contain AgentAction values")
             if action.kind not in {
                 "move-left",
                 "move-right",
@@ -318,167 +657,68 @@ class SharedWorld:
                 "communicate",
             }:
                 raise ValueError(f"unsupported action: {action.kind}")
-            event: dict[str, Any] = {
-                "step": self.step_index,
-                "type": "action",
-                "agent": agent_id,
-                "action": action.kind,
-                "node": agent.node,
-                "energy": agent.energy,
-                "success": False,
-            }
-            if (
-                action.kind in {"move-left", "move-right", "navigate"}
-                and agent.energy >= self.config.movement_cost
-            ):
-                current = self.config.nodes.index(agent.node)
-                delta = -1 if action.kind == "move-left" else 1
+            if action.kind in {"move-left", "move-right", "wait"}:
+                if action.target is not None or action.observation is not None:
+                    raise ValueError(f"{action.kind} does not accept a target or observation")
+            elif action.kind in {"navigate", "communicate"}:
+                if action.target is None or action.observation is None:
+                    raise ValueError(f"{action.kind} requires a target and evidence reference")
                 if action.kind == "navigate":
-                    fact = action.observation
+                    canonical = self._canonical_fact(agent_id, action.observation)
+                    if canonical is None or canonical.relation != "located_at":
+                        raise ValueError("navigate requires active owner-scoped location evidence")
+                    if canonical.value not in self.config.nodes:
+                        raise ValueError("navigation evidence refers to an unknown node")
+                    if action.target != canonical.value:
+                        raise ValueError("navigation target must match the referenced evidence")
+                else:
+                    if action.target not in self.agents or action.target == agent_id:
+                        raise ValueError("communication target must be another configured agent")
+                    if not self._communication_authorized(agent_id, action.target):
+                        raise ValueError("communication target is not authorized")
+                    if self.config.communication_mode == "disabled":
+                        raise ValueError("communication is disabled by the environment")
                     if (
-                        fact is None
-                        or fact.relation != "located_at"
-                        or fact.value not in self.config.nodes
-                        or agent.memory.query(fact.subject, fact.relation, self.step_index)
-                        != fact.value
+                        self.config.communication_mode == "controlled"
+                        and not controlled_communication
                     ):
-                        raise ValueError("navigate requires an active owner-scoped location fact")
-                    target_index = self.config.nodes.index(fact.value)
-                    right = (target_index - current) % len(self.config.nodes)
-                    delta = 1 if right <= len(self.config.nodes) // 2 else -1
-                destination = self.config.nodes[(current + delta) % len(self.config.nodes)]
-                agent.node = destination
-                agent.energy -= self.config.movement_cost
-                event.update(node=destination, energy=agent.energy, success=True)
-                if action.kind == "navigate" and action.observation is not None:
-                    event["knowledge_source"] = action.observation.source
-                    event["knowledge_sender"] = action.observation.source_agent
-                    event["knowledge_observed_step"] = action.observation.observed_step
-            elif action.kind == "collect" and action.target:
-                target = self.resource_state.get(action.target)
-                direct = any(
-                    item.resource_id == action.target for item in observation.visible_resources
-                )
-                if (
-                    target is not None
-                    and direct
-                    and int(target["units"]) - resource_delta.get(action.target, 0) > 0
-                    and agent.energy >= self.config.collection_cost
-                ):
-                    resource_delta[action.target] = resource_delta.get(action.target, 0) + 1
-                    agent.energy -= self.config.collection_cost
-                    agent.inventory[action.target] = agent.inventory.get(action.target, 0) + 1
-                    collected_by_agent[agent_id] = action.target
-                    reward[agent_id] = 1.0
-                    event["success"] = True
-                    event["resource"] = action.target
-                    event["energy"] = agent.energy
-            elif action.kind == "use" and action.target:
-                amount = agent.inventory.get(action.target, 0)
-                if amount > 0 and agent.energy < self.config.energy_capacity:
-                    agent.inventory[action.target] = amount - 1
-                    agent.energy = min(
-                        self.config.energy_capacity, agent.energy + self.config.resource_energy_gain
-                    )
-                    reward[agent_id] = 0.5
-                    event.update(success=True, resource=action.target, energy=agent.energy)
-            elif action.kind == "communicate" and action.target and action.observation:
-                candidate_receiver = self.agents.get(action.target)
-                fact = action.observation
-                known_value = agent.memory.query(fact.subject, fact.relation)
-                if (
-                    candidate_receiver is not None
-                    and candidate_receiver.agent_id != agent_id
-                    and self._communication_authorized(agent_id, candidate_receiver.agent_id)
-                    and any(
-                        item == fact and active
-                        for item, active in agent.memory.current_entries(self.step_index)
-                    )
-                    and known_value == fact.value
-                    and agent.energy >= self.config.communication_cost
-                    and len(json.dumps(asdict(fact), sort_keys=True).encode("utf-8"))
-                    <= self.config.max_message_bytes
-                ):
-                    outgoing = fact
-                    if (
-                        self.config.message_content_intervention != "truthful"
-                        and fact.relation == "located_at"
-                    ):
-                        choices = list(self.config.nodes)
-                        if self.config.message_content_intervention == "deliberately_wrong":
-                            choices = [node for node in choices if node != fact.value]
-                        outgoing = Observation(
-                            "intervention:" + self.config.message_content_intervention,
-                            fact.subject,
-                            fact.relation,
-                            self.communication_rng.choice(choices),
-                            confidence=fact.confidence,
-                            observed_step=fact.observed_step,
-                            observer_id=fact.observer_id,
-                            direct=False,
-                            provenance=fact.provenance,
-                            valid_until_step=fact.valid_until_step,
+                        raise ValueError("controlled communication requires explicit intervention")
+                    if self.config.communication_mode == "autonomous" and controlled_communication:
+                        raise ValueError(
+                            "controlled intervention requires controlled communication mode"
                         )
-                    agent.energy -= self.config.communication_cost
-                    self._pending_messages.append(
-                        {
-                            "sender": agent_id,
-                            "receiver": candidate_receiver.agent_id,
-                            "observation": _json_compatible(asdict(outgoing)),
-                        }
+                    if self._canonical_fact(agent_id, action.observation) is None:
+                        raise ValueError("communication requires active owner-scoped evidence")
+                    payload_bytes = len(
+                        json.dumps(asdict(action.observation), sort_keys=True).encode("utf-8")
                     )
-                    self.events.append(
-                        {
-                            "step": self.step_index,
-                            "type": "message_sent",
-                            "sender": agent_id,
-                            "receiver": candidate_receiver.agent_id,
-                            "payload": _json_compatible(asdict(outgoing)),
-                            "virtual_cost": self.config.communication_cost,
-                        }
-                    )
-                    event["success"] = True
-                    event["receiver"] = candidate_receiver.agent_id
-                    event["payload"] = _json_compatible(asdict(outgoing))
-                    event["energy"] = agent.energy
-            elif action.kind == "wait":
-                event["success"] = True
-            self.events.append(event)
-        for resource_id, collected in resource_delta.items():
-            self.resource_state[resource_id]["units"] = max(
-                0, int(self.resource_state[resource_id]["units"]) - collected
-            )
-        for _resource_id, state in self.resource_state.items():
-            if (
-                self.config.resource_regeneration_interval > 0
-                and self.step_index > 0
-                and self.step_index % self.config.resource_regeneration_interval == 0
-            ):
-                state["units"] = min(
-                    1000, int(state["units"]) + self.config.resource_regeneration_units
-                )
-        for agent_id, resource_id in collected_by_agent.items():
-            self.events.append(
-                {
-                    "step": self.step_index,
-                    "type": "resource_collected",
-                    "agent": agent_id,
-                    "resource": resource_id,
-                    "remaining": self.resource_state[resource_id]["units"],
-                }
-            )
-        for agent_id, action in chosen.items():
-            agent = self.agents[agent_id]
-            previous = observations[agent_id]
-            next_observation = self.sensor_view(agent_id)
-            agent.policy.learn(
-                previous, action, reward[agent_id], next_observation, self.step_index
-            )
-        self.step_index += 1
-        return self.events[start:]
+                    if payload_bytes > self.config.max_message_bytes:
+                        raise ValueError("communication payload exceeds configured size limit")
+            else:
+                if action.target is None or action.target not in self.resource_state:
+                    raise ValueError(f"{action.kind} requires a configured resource target")
+                if action.observation is not None:
+                    raise ValueError(f"{action.kind} does not accept an evidence reference")
+        if preflight:
+            return
+
+    def _intervene_on_payload(self, fact: Observation) -> Observation:
+        if self.config.message_content_intervention == "truthful" or fact.relation != "located_at":
+            return fact
+        choices = list(self.config.nodes)
+        if self.config.message_content_intervention == "deliberately_wrong":
+            choices = [node for node in choices if node != fact.value]
+        return replace(
+            fact,
+            source="intervention:" + self.config.message_content_intervention,
+            value=self.communication_rng.choice(choices),
+            direct=False,
+        )
 
     def relocate_resource(self, resource_id: str, node: str, units: int | None = None) -> None:
         """Apply an explicit environmental intervention and record its consequence."""
+        if len(self.events) >= self.config.max_event_records:
+            raise RuntimeError("configured world event retention limit would be exceeded")
         if resource_id not in self.resource_state or node not in self.config.nodes:
             raise ValueError("relocation requires a configured resource and world node")
         old_node = str(self.resource_state[resource_id]["node"])
@@ -495,8 +735,11 @@ class SharedWorld:
                 "type": "environment_changed",
                 "resource": resource_id,
                 "previous_node": old_node,
+                "previous_units": current_units,
                 "node": node,
                 "units": new_units,
+                "capacity_added": new_units,
+                "discarded_units": current_units,
             }
         )
 
@@ -527,6 +770,14 @@ class SharedWorld:
             },
             "events": self.events,
             "pending_messages": _json_compatible(self._pending_messages),
+            "pending_transitions": {
+                agent_id: {
+                    "observation": _observation_state_document(observation),
+                    "action": _action_document(action),
+                    "reward": reward,
+                }
+                for agent_id, (observation, action, reward) in self._pending_transitions.items()
+            },
             "rng_states": {
                 "environment": self.environment_rng.getstate(),
                 "intervention": self.intervention_rng.getstate(),
@@ -538,9 +789,15 @@ class SharedWorld:
 
     @classmethod
     def from_document(cls, document: dict[str, Any]) -> SharedWorld:
-        if document.get("format_version") != SNAPSHOT_VERSION:
+        snapshot_version = document.get("format_version")
+        if snapshot_version not in {2, 3, SNAPSHOT_VERSION}:
             raise ValueError("unsupported shared-world snapshot version")
         raw = dict(document["config"])
+        if "communication_mode" not in raw:
+            old_enabled = raw.pop("communication_enabled", True)
+            raw["communication_mode"] = "autonomous" if old_enabled else "disabled"
+        raw.pop("communication_enabled", None)
+        raw.pop("information_transfer_reward", None)
         raw["nodes"] = tuple(raw["nodes"])
         raw["agent_ids"] = tuple(raw["agent_ids"])
         raw["starting_nodes"] = tuple(raw.get("starting_nodes", ()))
@@ -573,8 +830,19 @@ class SharedWorld:
                 memory = IndividualMemory.from_document(raw_agent["memory"])
                 if memory.owner_id != str(agent_id):
                     raise ValueError("snapshot contains cross-owner memory")
+                if (
+                    memory.max_episodes != config.max_memory_episodes
+                    or memory.max_semantic_facts != config.max_memory_facts
+                    or memory.max_contradictions_per_fact != config.max_contradictions_per_fact
+                ):
+                    raise ValueError("snapshot memory retention limits do not match configuration")
             else:
-                memory = IndividualMemory(str(agent_id), max_episodes=config.max_memory_episodes)
+                memory = IndividualMemory(
+                    str(agent_id),
+                    max_episodes=config.max_memory_episodes,
+                    max_semantic_facts=config.max_memory_facts,
+                    max_contradictions_per_fact=config.max_contradictions_per_fact,
+                )
                 for item in raw_agent.get("memory_episodes", []):
                     memory.observe(Observation(**item))
             inventory = {
@@ -584,16 +852,39 @@ class SharedWorld:
                 key not in world.resource_state or value < 0 for key, value in inventory.items()
             ):
                 raise ValueError("snapshot contains invalid agent inventory")
+            policy_document = dict(raw_agent["policy"])
+            policy_document.setdefault("movement_cost", config.movement_cost)
+            policy_document.setdefault("collection_cost", config.collection_cost)
+            policy_document.setdefault("communication_cost", config.communication_cost)
+            policy_document.setdefault(
+                "communication_enabled", config.communication_mode == "autonomous"
+            )
+            policy_document.setdefault("max_q_entries", config.max_q_entries)
+            policy_document.setdefault("max_experiences", config.max_policy_experiences)
+            policy = TabularQPolicy.from_document(policy_document)
+            if (
+                policy.max_q_entries != config.max_q_entries
+                or policy.max_experiences != config.max_policy_experiences
+            ):
+                raise ValueError("snapshot policy retention limits do not match configuration")
             world.agents[str(agent_id)] = WorldAgent(
                 str(agent_id),
                 node,
                 energy,
                 memory,
-                TabularQPolicy.from_document(raw_agent["policy"]),
+                policy,
                 inventory,
             )
         world.events = list(document["events"])
         world._pending_messages = list(document["pending_messages"])
+        world._pending_transitions = {
+            str(agent_id): (
+                _observation_state_from_document(item["observation"]),
+                _action_from_document(item["action"]),
+                float(item["reward"]),
+            )
+            for agent_id, item in document.get("pending_transitions", {}).items()
+        }
         if "rng_states" in document:
             states = document["rng_states"]
             world.environment_rng.setstate(_nested_tuple(states["environment"]))
@@ -641,7 +932,10 @@ class SharedWorld:
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != manifest["artifacts"][0]["sha256"]:
             raise ValueError("shared-world snapshot hash does not match its manifest")
-        world = cls.from_document(json.loads(data))
+        document = json.loads(data)
+        world = cls.from_document(document)
+        if manifest.get("format_version") not in {2, 3, SNAPSHOT_VERSION}:
+            raise ValueError("unsupported snapshot manifest version")
         if world.run_id != manifest["run_id"] or world.step_index != manifest["step_index"]:
             raise ValueError("snapshot identity does not match its manifest")
         return world
@@ -652,9 +946,12 @@ def _default_policy(_agent_id: str, config: WorldConfig) -> IndividualPolicy:
         config.learning_rate,
         config.discount_factor,
         config.exploration_rate,
+        config.movement_cost,
         config.collection_cost,
         config.communication_cost,
-        config.communication_enabled,
+        config.communication_mode == "autonomous",
+        config.max_q_entries,
+        config.max_policy_experiences,
     )
 
 
@@ -667,6 +964,52 @@ def _nested_tuple(value: Any) -> Any:
     if isinstance(value, list):
         return tuple(_nested_tuple(item) for item in value)
     return value
+
+
+def _observation_state_document(observation: WorldObservation) -> dict[str, Any]:
+    raw = asdict(observation)
+    raw["known_facts"] = [
+        {"observation": asdict(item.observation), "active": item.active}
+        for item in observation.known_facts
+    ]
+    return cast(dict[str, Any], _json_compatible(raw))
+
+
+def _observation_state_from_document(raw: dict[str, Any]) -> WorldObservation:
+    data = dict(raw)
+    data["neighbors"] = tuple(data["neighbors"])
+    data["visible_resources"] = tuple(VisibleResource(**item) for item in data["visible_resources"])
+    data["inventory"] = tuple(VisibleResource(**item) for item in data.get("inventory", ()))
+    data["known_facts"] = tuple(
+        KnownFact(
+            Observation(
+                **{
+                    **item["observation"],
+                    "provenance": tuple(item["observation"].get("provenance", ())),
+                }
+            ),
+            bool(item["active"]),
+        )
+        for item in data.get("known_facts", ())
+    )
+    data["authorized_recipients"] = tuple(data.get("authorized_recipients", ()))
+    return WorldObservation(**data)
+
+
+def _action_document(action: AgentAction) -> dict[str, Any]:
+    return {
+        "kind": action.kind,
+        "target": action.target,
+        "observation": asdict(action.observation) if action.observation is not None else None,
+    }
+
+
+def _action_from_document(raw: dict[str, Any]) -> AgentAction:
+    fact_data = raw.get("observation")
+    fact = None
+    if fact_data is not None:
+        fact = Observation(**{**fact_data, "provenance": tuple(fact_data.get("provenance", ()))})
+    return AgentAction(str(raw["kind"]), raw.get("target"), fact)
 
 
 def _json_compatible(value: Any) -> Any:

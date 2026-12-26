@@ -35,6 +35,7 @@ class WorldObservation:
     known_facts: tuple[KnownFact, ...] = ()
     authorized_recipients: tuple[str, ...] = ()
     energy_capacity: int = 20
+    terminal: bool = False
 
 
 @dataclass(frozen=True, slots=True)

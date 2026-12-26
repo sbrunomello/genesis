@@ -1,5 +1,13 @@
 # Research log
 
+## 2026-12-26 — Goal 03 scientific integrity audit
+
+**Starting state.** Began the final-stabilization objective from clean branch `feature/goal-03-cognitive-evolution`, local and remote HEAD `d03b3f83f12008dcc2d7b0c8468628613322da55`. Read the active development policy, charter, architecture overview, E03 methodology/results, evidence policy, and prior research log. The previous E03 results and evidence are retained; no Goal 04 work is in scope.
+
+**Plan before correction.** Reproduce each reported blocker on the starting commit; capture the current full-test baseline; add deterministic regression tests; then fix action feasibility, temporal transition semantics, evidence resolution, provenance, communication modes, and atomic rounds. Next audit replay, resources, visualization, snapshot/checkpoint compatibility, E03B controls and metrics, and scale. Re-run affected experiments only after implementation stabilizes, keep old runs intact, archive new manifests with hashes and exact commit, update a lightweight reproduction guide and the PR, then validate locally and through GitHub Actions.
+
+**Pre-change reproductions, 20:43 UTC.** On the clean starting commit: a zero-energy policy with one consumable inventory unit selected `wait` even though `use` was available; the observed transition was `(current.step=0, next.step=0, learn.step=0)`; an expired indirect message replaced a still-valid direct fact and made `query(..., at_step=11)` return `None`; a fabricated navigation reference was logged as source agent `agent-9`; an explicit message was sent with `communication_enabled=False`; and a valid first action moved an agent before a later unsupported action raised, leaving the clock unchanged. These observations reproduce P1.1–P1.6, respectively. The original full suite then passed 56 tests. Implementation began after these observations.
+
 ## 2026-12-26 — Goal 03 cognitive integration hardening
 
 **Scope and plan.** The active work follows the Goal 03 hardening objective. Prior E03 artifacts and the original standalone E03B remain historical evidence; current `e03b` routes through SharedWorld, with `e03b-legacy` retained as a reproducer. No Goal 04 work was started.

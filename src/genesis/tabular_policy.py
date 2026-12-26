@@ -35,9 +35,13 @@ class TabularQPolicy:
     learning_rate: float
     discount_factor: float
     exploration_rate: float
+    movement_cost: int = 1
     collection_cost: int = 2
     communication_cost: int = 1
     communication_enabled: bool = True
+    max_q_entries: int = 16_384
+    max_experiences: int = 4096
+    learning_enabled: bool = True
     q_values: dict[str, float] = field(default_factory=dict)
     experiences: list[dict[str, Any]] = field(default_factory=list)
 
@@ -48,6 +52,10 @@ class TabularQPolicy:
             raise ValueError("discount_factor must be in [0, 1]")
         if not 0.0 <= self.exploration_rate <= 1.0:
             raise ValueError("exploration_rate must be in [0, 1]")
+        if min(self.movement_cost, self.collection_cost, self.communication_cost) < 0:
+            raise ValueError("action costs must be non-negative")
+        if min(self.max_q_entries, self.max_experiences) < 1:
+            raise ValueError("policy retention limits must be positive")
 
     @staticmethod
     def state_key(observation: WorldObservation) -> str:
@@ -80,7 +88,9 @@ class TabularQPolicy:
         return f"{action.kind}|{action.target or ''}|{fact_key}"
 
     def available_actions(self, observation: WorldObservation) -> tuple[AgentAction, ...]:
-        actions = [AgentAction("move-left"), AgentAction("move-right"), AgentAction("wait")]
+        actions = [AgentAction("wait")]
+        if observation.energy >= self.movement_cost:
+            actions.extend((AgentAction("move-left"), AgentAction("move-right")))
         if observation.energy >= self.collection_cost:
             actions.extend(
                 AgentAction("collect", item.resource_id)
@@ -108,8 +118,6 @@ class TabularQPolicy:
         return tuple(actions)
 
     def act(self, observation: WorldObservation, rng: random.Random) -> AgentAction:
-        if observation.energy <= 0:
-            return AgentAction("wait")
         state = self.state_key(observation)
         available = self.available_actions(observation)
         if rng.random() < self.exploration_rate:
@@ -132,12 +140,12 @@ class TabularQPolicy:
         next_observation: WorldObservation,
         step: int,
     ) -> None:
+        if not self.learning_enabled:
+            return
         current_key = self.state_key(observation)
         action_key = f"{current_key}|{self.action_key(action)}"
         next_actions = (
-            self.available_actions(next_observation)
-            if next_observation.energy > 0
-            else (AgentAction("wait"),)
+            self.available_actions(next_observation) if not next_observation.terminal else ()
         )
         future = max(
             (
@@ -149,6 +157,8 @@ class TabularQPolicy:
             default=0.0,
         )
         old = self.q_values.get(action_key, 0.0)
+        if action_key not in self.q_values and len(self.q_values) >= self.max_q_entries:
+            self.q_values.pop(next(iter(self.q_values)))
         self.q_values[action_key] = old + self.learning_rate * (
             reward + self.discount_factor * future - old
         )
@@ -161,6 +171,8 @@ class TabularQPolicy:
                 "next_state": self.state_key(next_observation),
             }
         )
+        if len(self.experiences) > self.max_experiences:
+            del self.experiences[: len(self.experiences) - self.max_experiences]
 
     def to_document(self) -> dict[str, Any]:
         return {
@@ -168,9 +180,13 @@ class TabularQPolicy:
             "learning_rate": self.learning_rate,
             "discount_factor": self.discount_factor,
             "exploration_rate": self.exploration_rate,
+            "movement_cost": self.movement_cost,
             "collection_cost": self.collection_cost,
             "communication_cost": self.communication_cost,
             "communication_enabled": self.communication_enabled,
+            "max_q_entries": self.max_q_entries,
+            "max_experiences": self.max_experiences,
+            "learning_enabled": self.learning_enabled,
             "q_values": self.q_values,
             "experiences": self.experiences,
         }
@@ -186,9 +202,13 @@ class TabularQPolicy:
             float(document["learning_rate"]),
             float(document["discount_factor"]),
             float(document["exploration_rate"]),
+            int(document.get("movement_cost", 1)),
             int(document.get("collection_cost", 2)),
             int(document.get("communication_cost", 1)),
             bool(document.get("communication_enabled", True)),
+            int(document.get("max_q_entries", 16_384)),
+            int(document.get("max_experiences", 4096)),
+            bool(document.get("learning_enabled", True)),
             q_values,
             list(document["experiences"]),
         )

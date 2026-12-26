@@ -90,12 +90,66 @@ def test_event_reducer_hides_future_resource_exhaustion_and_position() -> None:
     assert after["resource_units"] == 0
 
 
+def test_event_reducer_tracks_multiple_resources_regeneration_learning_and_messages() -> None:
+    config = {
+        "agent_ids": ["a"],
+        "initial_energy": 8,
+        "resource_sites": [("r1", "node-1", 1), ("r2", "node-2", 2)],
+    }
+    events = [
+        {"step": 1, "type": "resource_collected", "resource": "r1", "remaining": 0},
+        {"step": 1, "type": "resource_collection_batch", "resource": "r1", "remaining": 0},
+        {
+            "step": 2,
+            "type": "resource_regenerated",
+            "resource": "r1",
+            "units": 2,
+            "capacity_added": 2,
+            "remaining": 2,
+        },
+        {
+            "step": 2,
+            "type": "learning_update",
+            "agent": "a",
+            "q_entries": 7,
+            "experience_count": 12,
+        },
+        {"step": 3, "type": "message_sent", "sender": "a"},
+        {"step": 3, "type": "message_received", "receiver": "a"},
+        {
+            "step": 4,
+            "type": "environment_changed",
+            "resource": "r2",
+            "previous_node": "node-2",
+            "node": "node-3",
+            "units": 1,
+            "capacity_added": 1,
+            "discarded_units": 2,
+        },
+    ]
+
+    before = _reduce_world_events(events, 6, config, {"a": "node-0"}, "node-1", 1)
+    after = _reduce_world_events(events, len(events), config, {"a": "node-0"}, "node-1", 1)
+    assert before["resources"]["r1"] == {
+        "node": "node-1",
+        "units": 2,
+        "capacity_total": 3,
+        "discarded": 0,
+    }
+    assert before["agent_q_entries"]["a"] == 7
+    assert (before["messages_sent"], before["messages_received"]) == (1, 1)
+    assert before["resources"]["r2"]["node"] == "node-2"
+    assert after["resources"]["r2"]["node"] == "node-3"
+    assert after["resources"]["r2"]["discarded"] == 2
+
+
 def test_integrated_e03b_uses_shared_world_and_fixed_scenario(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     result = run_e03b_world(23, "content_truthful", steps=9)
-    assert result["scenario"]["relocation_target"] == "node-4"
-    assert result["scenario"]["scenario_seed"] == 23
-    assert result["metrics"]["message_count"] >= 0
+    assert result["scenario"]["relocation_target"] in {"node-2", "node-3", "node-4"}
+    assert result["training"]["scenario"]["scenario_seed"] == 23
+    assert result["scenario"]["scenario_seed"] == result["evaluation_seed"]
+    assert result["evaluation"]["metrics"]["messages_sent"] >= 0
     assert min(result["metrics"]["energy_remaining"].values()) >= 0
     assert (tmp_path / result["artifact"]).exists()
 
@@ -115,6 +169,17 @@ def test_content_intervention_pairs_keep_message_delivery_schedule(tmp_path, mon
     assert deliveries(truthful) == deliveries(randomized)
 
 
+def test_e03b_frozen_controls_receive_no_q_updates(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    learned = run_e03b_world(37, "learned_silent", steps=10, persist=False)
+    frozen = run_e03b_world(37, "frozen_silent", steps=10, persist=False)
+
+    assert learned["training"]["metrics"]["learning_update_events"] > 0
+    assert frozen["training"]["metrics"]["learning_update_events"] == 0
+    assert all(value == 0 for value in frozen["evaluation"]["metrics"]["agent_q_entries"].values())
+    assert frozen["evaluation"]["metrics"]["active_information_entries"] > 0
+
+
 def test_checkpoint_tokenizer_validation_rejects_same_size_different_merges(tmp_path) -> None:
     first = ByteBPE([(97, 98)])
     second = ByteBPE([(98, 99)])
@@ -130,7 +195,9 @@ def test_checkpoint_tokenizer_validation_rejects_same_size_different_merges(tmp_
 def test_goal03_plot_is_vector_and_keeps_accuracy_inputs() -> None:
     conditions = (
         "learned_silent",
+        "frozen_silent",
         "learned_autonomous",
+        "frozen_autonomous",
         "predefined_reference",
         "content_truthful",
         "content_randomized",
@@ -184,6 +251,16 @@ def test_e03a_is_bounded_and_records_distinct_control_groups(tmp_path, monkeypat
     assert 0.0 <= result["phase_metrics"][-1]["replay_generalization_accuracy"] <= 1.0
     assert result["phase_metrics"][-1]["replay_retention_accuracy"] is not None
     assert (tmp_path / result["artifact"]).exists()
+
+
+def test_e03a_replay_capacity_smaller_than_batch_uses_replacement(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = run_e03a(seed=5, phases=3, facts_per_phase=8, updates_per_phase=2, replay_capacity=1)
+    assert result["config"]["replay_capacity"] == 1
+    assert all(row["cumulative_examples_processed"] > 0 for row in result["phase_metrics"])
+    assert all(
+        row["held_out_facts"] >= row["new_held_out_facts"] for row in result["phase_metrics"]
+    )
 
 
 def test_e03a_supports_multiple_explicit_procedural_rules(tmp_path, monkeypatch) -> None:

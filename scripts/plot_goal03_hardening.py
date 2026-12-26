@@ -27,7 +27,9 @@ def _render(summary: dict[str, object]) -> tuple[str, dict[str, object]]:
     capacities = [6, 12, 24]
     conditions = [
         "learned_silent",
+        "frozen_silent",
         "learned_autonomous",
+        "frozen_autonomous",
         "predefined_reference",
         "content_truthful",
         "content_randomized",
@@ -46,7 +48,10 @@ def _render(summary: dict[str, object]) -> tuple[str, dict[str, object]]:
         _text(
             width / 2,
             60,
-            f"Independent seeds {seed_label} · mean ± sample SD · n=10 per condition",
+            (
+                f"Independent seeds {seed_label} · mean and 95% t interval · "
+                f"n={len(seed_set)} per condition"
+            ),
             14,
         ),
     ]
@@ -81,16 +86,18 @@ def _render(summary: dict[str, object]) -> tuple[str, dict[str, object]]:
                 px = left + (index + 0.5) * plot_width / len(capacities)
                 for key, color in colors.items():
                     stats = group[key]
-                    mean, sd = float(stats["mean"]), float(stats["sample_sd"])
+                    mean = float(stats["mean"])
+                    low_ci = float(stats.get("ci95_low", mean - float(stats["sample_sd"])))
+                    high_ci = float(stats.get("ci95_high", mean + float(stats["sample_sd"])))
                     py = bottom - mean * plot_height
-                    low = bottom - max(0.0, mean - sd) * plot_height
-                    high = bottom - min(1.0, mean + sd) * plot_height
+                    low = bottom - max(0.0, low_ci) * plot_height
+                    high = bottom - min(1.0, high_ci) * plot_height
                     parts.append(
                         f'<line x1="{px}" y1="{high:.1f}" x2="{px}" '
                         f'y2="{low:.1f}" stroke="{color}" stroke-width="3"/>'
                     )
                     parts.append(f'<circle cx="{px}" cy="{py:.1f}" r="7" fill="{color}"/>')
-                    points[key].append((px, py, sd))
+                    points[key].append((px, py, 0.0))
                 parts.append(_text(px, bottom + 25, str(capacity), 13))
             parts.append(
                 _text(left + plot_width / 2, bottom + 54, "Replay buffer capacity (facts)", 13)
@@ -115,7 +122,9 @@ def _render(summary: dict[str, object]) -> tuple[str, dict[str, object]]:
             group_width = plot_width / len(conditions)
             for index, condition in enumerate(conditions):
                 stats = e03b[condition]["resource_collected"]
-                mean, sd = float(stats["mean"]), float(stats["sample_sd"])
+                mean = float(stats["mean"])
+                low_ci = float(stats.get("ci95_low", mean - float(stats["sample_sd"])))
+                high_ci = float(stats.get("ci95_high", mean + float(stats["sample_sd"])))
                 bar_width = group_width * 0.48
                 px = left + index * group_width + group_width * 0.26
                 bar_height = mean / 7.0 * plot_height
@@ -124,8 +133,8 @@ def _render(summary: dict[str, object]) -> tuple[str, dict[str, object]]:
                     f'<rect x="{px:.1f}" y="{py:.1f}" width="{bar_width:.1f}" '
                     f'height="{bar_height:.1f}" fill="#0f766e"/>'
                 )
-                error_top = bottom - min(7.0, mean + sd) / 7.0 * plot_height
-                error_bottom = bottom - max(0.0, mean - sd) / 7.0 * plot_height
+                error_top = bottom - min(7.0, high_ci) / 7.0 * plot_height
+                error_bottom = bottom - max(0.0, low_ci) / 7.0 * plot_height
                 center = px + bar_width / 2
                 parts.append(
                     f'<line x1="{center:.1f}" y1="{error_top:.1f}" '
@@ -140,10 +149,7 @@ def _render(summary: dict[str, object]) -> tuple[str, dict[str, object]]:
         _text(
             width / 2,
             height - 20,
-            (
-                "E03A pair generalization was zero for all capacities; "
-                "E03B content pairs were sparse and inconclusive."
-            ),
+            ("Error bars show 95% t intervals across seeds; frozen policies receive no Q updates."),
             13,
         )
     )
@@ -177,7 +183,7 @@ def main() -> None:
     args = parser.parse_args()
     summary_bytes = args.summary.read_bytes()
     summary = json.loads(summary_bytes)
-    svg, plotting_data = _render(summary["result"])
+    svg, plotting_data = _render(summary.get("result", summary))
     run_id = f"e03-plots-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     folder = args.output_root / run_id
     folder.mkdir(parents=True, exist_ok=False)

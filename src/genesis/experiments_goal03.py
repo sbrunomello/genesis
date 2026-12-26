@@ -9,7 +9,7 @@ import random
 import subprocess
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -99,6 +99,21 @@ def _derive_experiment_seed(seed: int, stream: str) -> int:
     return int.from_bytes(digest[:8], "big")
 
 
+@dataclass(slots=True)
+class HybridRelationMemory:
+    """Exact lookup for stored pairs with an inference-only neural fallback."""
+
+    external: dict[int, int]
+    fallback_model: nn.Module
+
+    def query(self, key: int, features: torch.Tensor) -> tuple[int, str]:
+        if key in self.external:
+            return self.external[key], "external_memory"
+        with torch.inference_mode():
+            value = int(self.fallback_model(features.reshape(1, -1)).argmax(dim=1).item())
+        return value, "neural_fallback"
+
+
 def run_e03a(
     seed: int = 17,
     phases: int = 4,
@@ -119,7 +134,8 @@ def run_e03a(
         raise ValueError("seed/phases/facts/updates outside bounded E03A limits")
     started = time.perf_counter()
     cpu_started = time.process_time()
-    sample_rng = random.Random(_derive_experiment_seed(seed, "e03a-training-sampling"))
+    sequential_rng = random.Random(_derive_experiment_seed(seed, "e03a-sequential-sampling"))
+    replay_rng = random.Random(_derive_experiment_seed(seed, "e03a-replay-sampling"))
     entity_count = facts_per_phase
     input_count = entity_count + phases
     pair_count = phases * entity_count
@@ -176,18 +192,21 @@ def run_e03a(
     external: dict[int, int] = {}
     rows: list[dict[str, Any]] = []
     initial_phase_accuracy: dict[str, list[float]] = {"sequential": [], "replay": []}
+    held_out_seen: list[int] = []
+    hybrid_policy = HybridRelationMemory(external, replay_model)
     for phase in range(phases):
         start = phase * entity_count
         phase_train_entities = training_entities_by_phase[phase]
         phase_holdout_entities = held_out_entities_by_phase[phase]
         new = [start + entity for entity in phase_train_entities]
         held_out = [start + entity for entity in phase_holdout_entities]
+        held_out_seen.extend(held_out)
         batch_size = min(8, len(new))
         external.update({index: int(targets[index]) for index in new})
         seen.extend(new)
         training_started = time.perf_counter()
         for _ in range(updates_per_phase):
-            sample = sample_rng.sample(new, batch_size)
+            sample = sequential_rng.sample(new, batch_size)
             sequential_optimizer.zero_grad(set_to_none=True)
             loss = nn.functional.cross_entropy(sequential(features[sample]), targets[sample])
             cast(Any, loss).backward()
@@ -196,7 +215,11 @@ def run_e03a(
         phase_replay = (replay + new)[-capacity:]
         replay = phase_replay
         for _ in range(updates_per_phase):
-            sample = sample_rng.sample(replay, batch_size)
+            sample = (
+                replay_rng.sample(replay, batch_size)
+                if len(replay) >= batch_size
+                else replay_rng.choices(replay, k=batch_size)
+            )
             replay_optimizer.zero_grad(set_to_none=True)
             loss = nn.functional.cross_entropy(replay_model(features[sample]), targets[sample])
             cast(Any, loss).backward()
@@ -207,9 +230,9 @@ def run_e03a(
             sequential_prediction = sequential(features[seen]).argmax(dim=1).tolist()
             replay_prediction = replay_model(features[seen]).argmax(dim=1).tolist()
             frozen_prediction = frozen(features[seen]).argmax(dim=1).tolist()
-            sequential_generalization = sequential(features[held_out]).argmax(dim=1).tolist()
-            replay_generalization = replay_model(features[held_out]).argmax(dim=1).tolist()
-            frozen_generalization = frozen(features[held_out]).argmax(dim=1).tolist()
+            sequential_generalization = sequential(features[held_out_seen]).argmax(dim=1).tolist()
+            replay_generalization = replay_model(features[held_out_seen]).argmax(dim=1).tolist()
+            frozen_generalization = frozen(features[held_out_seen]).argmax(dim=1).tolist()
             prior = [index for index in seen if index not in new]
             sequential_retained = (
                 sequential(features[prior]).argmax(dim=1).tolist() if prior else []
@@ -219,9 +242,11 @@ def run_e03a(
             replay_acquired = replay_model(features[new]).argmax(dim=1).tolist()
         inference_seconds = time.perf_counter() - inference_started
         memory_started = time.perf_counter()
+        hybrid_seen = [hybrid_policy.query(index, features[index]) for index in seen]
+        hybrid_holdout = [hybrid_policy.query(index, features[index]) for index in held_out_seen]
         external_prediction = [external.get(index) for index in seen]
-        hybrid_seen_prediction = [external.get(index) for index in seen]
-        hybrid_holdout_prediction = replay_model(features[held_out]).argmax(dim=1).tolist()
+        hybrid_seen_prediction = [prediction for prediction, _source in hybrid_seen]
+        hybrid_holdout_prediction = [prediction for prediction, _source in hybrid_holdout]
         memory_lookup_seconds = time.perf_counter() - memory_started
         sequential_accuracy = sum(
             a == int(targets[i]) for i, a in zip(seen, sequential_prediction, strict=True)
@@ -237,14 +262,15 @@ def run_e03a(
             for index, prediction in zip(seen, external_prediction, strict=True)
         ) / len(seen)
         sequential_gen = sum(
-            a == int(targets[i]) for i, a in zip(held_out, sequential_generalization, strict=True)
-        ) / len(held_out)
+            a == int(targets[i])
+            for i, a in zip(held_out_seen, sequential_generalization, strict=True)
+        ) / len(held_out_seen)
         replay_gen = sum(
-            a == int(targets[i]) for i, a in zip(held_out, replay_generalization, strict=True)
-        ) / len(held_out)
+            a == int(targets[i]) for i, a in zip(held_out_seen, replay_generalization, strict=True)
+        ) / len(held_out_seen)
         frozen_gen = sum(
-            a == int(targets[i]) for i, a in zip(held_out, frozen_generalization, strict=True)
-        ) / len(held_out)
+            a == int(targets[i]) for i, a in zip(held_out_seen, frozen_generalization, strict=True)
+        ) / len(held_out_seen)
         sequential_acquisition = sum(
             a == int(targets[i]) for i, a in zip(new, sequential_acquired, strict=True)
         ) / len(new)
@@ -273,7 +299,8 @@ def run_e03a(
                 "facts_acquired": len(new),
                 "batch_size": batch_size,
                 "evaluated_facts": len(seen),
-                "held_out_facts": len(held_out),
+                "held_out_facts": len(held_out_seen),
+                "new_held_out_facts": len(held_out),
                 "frozen_baseline_accuracy": frozen_accuracy,
                 "frozen_generalization_accuracy": frozen_gen,
                 "sequential_neural_accuracy": sequential_accuracy,
@@ -287,6 +314,9 @@ def run_e03a(
                 "replay_forgetting": replay_forgetting,
                 "replay_generalization_accuracy": replay_gen,
                 "external_memory_accuracy": external_accuracy,
+                "external_memory_acquisition_accuracy": 1.0,
+                "external_memory_retention_accuracy": 1.0 if prior else None,
+                "external_memory_forgetting": 0.0,
                 "external_memory_generalization_accuracy": 0.0,
                 "hybrid_accuracy": sum(
                     prediction == int(targets[index])
@@ -295,11 +325,16 @@ def run_e03a(
                 / len(seen),
                 "hybrid_generalization_accuracy": sum(
                     prediction == int(targets[index])
-                    for index, prediction in zip(held_out, hybrid_holdout_prediction, strict=True)
+                    for index, prediction in zip(
+                        held_out_seen, hybrid_holdout_prediction, strict=True
+                    )
                 )
-                / len(held_out),
+                / len(held_out_seen),
+                "hybrid_acquisition_accuracy": 1.0,
+                "hybrid_retention_accuracy": 1.0 if prior else None,
+                "hybrid_forgetting": 0.0,
                 "hybrid_memory_hits": len(seen),
-                "hybrid_neural_fallbacks": len(held_out),
+                "hybrid_neural_fallbacks": len(held_out_seen),
                 "neural_updates": (phase + 1) * updates_per_phase,
                 "external_memory_facts": len(external),
                 "external_memory_bytes_estimate": len(json.dumps(external).encode("utf-8")),
@@ -328,6 +363,8 @@ def run_e03a(
         "batch_size": min(8, len(training_entities)),
         "evaluation": "inference_mode",
         "replay_capacity": min(replay_capacity, pair_count - 1),
+        "sequential_sampling_seed": _derive_experiment_seed(seed, "e03a-sequential-sampling"),
+        "replay_sampling_seed": _derive_experiment_seed(seed, "e03a-replay-sampling"),
         "holdout_mode": "compositional_pair_holdout",
         "training_fact_count": sum(len(items) for items in training_entities_by_phase.values()),
         "held_out_pair_count": sum(len(items) for items in held_out_entities_by_phase.values()),
@@ -337,6 +374,7 @@ def run_e03a(
     result = {
         "hypothesis": "external or hybrid memory may retain sequentially acquired exact relations",
         "rule_name": rule_name,
+        "config": config,
         "groups": ["frozen", "sequential_neural", "neural_replay", "external_memory", "hybrid"],
         "phase_metrics": rows,
         "interpretation": "memory groups use exact lookup; neural groups use learned classifier",
@@ -749,33 +787,37 @@ class _ReferencePolicy:
         return {"type": "predefined_reference"}
 
 
-def run_e03b_world(
-    seed: int, condition: str, steps: int = 24, persist: bool = True
-) -> dict[str, Any]:
-    """Run an E03B condition through the shared cognitive world."""
-    conditions = {
-        "learned_silent",
-        "learned_autonomous",
-        "predefined_reference",
-        "content_truthful",
-        "content_randomized",
-        "oracle",
-    }
-    if seed < 0 or steps < 8 or condition not in conditions:
-        raise ValueError("invalid integrated E03B seed, condition, or horizon")
-    started = time.perf_counter()
-    cpu_started = time.process_time()
+def _e03b_world(
+    seed: int,
+    condition: str,
+    steps: int,
+    *,
+    policy_updates: bool,
+) -> tuple[SharedWorld, dict[str, Any]]:
+    from genesis.tabular_policy import TabularQPolicy
+
     nodes = tuple(f"node-{index}" for index in range(6))
     agent_ids = tuple(f"agent-{index}" for index in range(4))
+    scenario_rng = random.Random(_derive_experiment_seed(seed, "e03b-scenario"))
+    relocation_target = scenario_rng.choice(("node-2", "node-3", "node-4"))
+    starting_nodes = ("node-0", "node-1", relocation_target, "node-5")
+    controlled = condition in {"content_truthful", "content_randomized"}
+    silent = condition in {"learned_silent", "frozen_silent"}
+    mode = (
+        "controlled"
+        if controlled
+        else "disabled"
+        if silent or condition == "oracle"
+        else "autonomous"
+    )
     config = WorldConfig(
         seed=seed,
         nodes=nodes,
         agent_ids=agent_ids,
-        starting_nodes=("node-0", "node-1", "node-3", "node-5"),
+        starting_nodes=starting_nodes,
         resource_sites=(("resource-0", "node-1", 3),),
         max_steps=steps,
-        communication_enabled=condition
-        not in {"learned_silent", "oracle", "content_truthful", "content_randomized"},
+        communication_mode=mode,
         message_content_intervention="randomized"
         if condition == "content_randomized"
         else "truthful",
@@ -786,29 +828,46 @@ def run_e03b_world(
             if sender != receiver
         ),
     )
-    policy_factory = (
+
+    def policy_factory(_agent_id: str, current: WorldConfig) -> TabularQPolicy:
+        return TabularQPolicy(
+            current.learning_rate,
+            current.discount_factor,
+            current.exploration_rate,
+            current.movement_cost,
+            current.collection_cost,
+            current.communication_cost,
+            current.communication_mode == "autonomous",
+            current.max_q_entries,
+            current.max_policy_experiences,
+            policy_updates,
+        )
+
+    reference = (
         (lambda _agent_id, _config: _ReferencePolicy())
         if condition == "predefined_reference"
-        else None
+        else policy_factory
     )
     world = SharedWorld(
-        config, run_id=f"e03b-{condition}-seed-{seed}", policy_factory=policy_factory
+        config,
+        run_id=f"e03b-{condition}-seed-{seed}-{uuid.uuid4().hex[:8]}",
+        policy_factory=reference,
     )
     relocation_step = max(4, steps // 3)
     scenario = {
         "scenario_seed": seed,
         "initial_resource": ["node-1", 3],
         "relocation_step": relocation_step,
-        "relocation_target": "node-4",
-        "initial_positions": dict(zip(agent_ids, config.starting_nodes, strict=True)),
+        "relocation_target": relocation_target,
+        "initial_positions": dict(zip(agent_ids, starting_nodes, strict=True)),
         "config": asdict(config),
     }
-    scheduled_content_action: tuple[str, str, Observation] | None = None
+    pending_intervention: tuple[str, str, Observation] | None = None
+    contacted: set[str] = set()
     for _ in range(steps):
-        if world.step_index == scenario["relocation_step"]:
-            world.relocate_resource("resource-0", str(scenario["relocation_target"]), units=3)
+        if world.step_index == relocation_step:
+            world.relocate_resource("resource-0", relocation_target, units=3)
         if condition == "oracle":
-            # Privileged upper-bound action control, separate from policy inputs.
             target = str(world.resource_state["resource-0"]["node"])
             oracle_actions: dict[str, AgentAction] = {}
             for agent_id, agent in world.agents.items():
@@ -816,103 +875,239 @@ def run_e03b_world(
                     oracle_actions[agent_id] = AgentAction("collect", "resource-0")
                 else:
                     current = nodes.index(agent.node)
-                    dest = nodes.index(target)
-                    delta = (dest - current) % len(nodes)
+                    delta = (nodes.index(target) - current) % len(nodes)
                     oracle_actions[agent_id] = AgentAction(
                         "move-right" if delta <= len(nodes) // 2 else "move-left"
                     )
             world.step(oracle_actions)
         else:
-            forced_actions = None
-            if scheduled_content_action is not None:
-                sender, receiver, fact = scheduled_content_action
-                forced_actions = {sender: AgentAction("communicate", receiver, fact)}
-                scheduled_content_action = None
-            world.step(forced_actions)
-            if (
-                condition in {"content_truthful", "content_randomized"}
-                and world.step_index == relocation_step + 1
-            ):
-                target = str(scenario["relocation_target"])
-                for sender in config.agent_ids:
-                    direct = [
-                        item
-                        for item, active in world.agents[sender].memory.current_entries(
-                            world.step_index
-                        )
-                        if active
-                        and item.subject == "resource-0"
-                        and item.relation == "located_at"
-                        and item.value == target
-                        and item.direct
-                    ]
-                    if direct:
-                        receiver = next(item for item in config.agent_ids if item != sender)
-                        scheduled_content_action = (sender, receiver, direct[0])
-                        break
-    actions = [event for event in world.events if event.get("type") == "action"]
-    messages = [event for event in world.events if event.get("type") == "message_sent"]
-    metrics = {
-        "condition": condition,
-        "steps": steps,
-        "resource_collected": sum(
-            bool(event.get("success")) and event.get("action") == "collect" for event in actions
+            selected = None
+            if pending_intervention is not None:
+                sender, receiver, fact = pending_intervention
+                selected = {sender: AgentAction("communicate", receiver, fact)}
+                pending_intervention = None
+            world.step(selected, controlled_communication=selected is not None)
+        if (
+            controlled
+            and world.step_index > relocation_step
+            and len(contacted) < len(agent_ids) - 1
+        ):
+            direct_candidates = [
+                (agent_id, fact)
+                for agent_id, agent in world.agents.items()
+                for fact, active in agent.memory.current_entries(world.step_index)
+                if active
+                and fact.direct
+                and fact.subject == "resource-0"
+                and fact.relation == "located_at"
+                and fact.value == relocation_target
+            ]
+            for sender, fact in direct_candidates:
+                receiver_id: str | None = next(
+                    (
+                        agent_id
+                        for agent_id in agent_ids
+                        if agent_id != sender and agent_id not in contacted
+                    ),
+                    None,
+                )
+                if receiver_id is not None:
+                    pending_intervention = (sender, receiver_id, fact)
+                    contacted.add(receiver_id)
+                    break
+    return world, scenario
+
+
+def _e03b_metrics(world: SharedWorld, scenario: dict[str, Any]) -> dict[str, Any]:
+    events = world.events
+    actions = [event for event in events if event.get("type") == "action"]
+    messages_sent = [event for event in events if event.get("type") == "message_sent"]
+    messages_received = [event for event in events if event.get("type") == "message_received"]
+    collected = [
+        event for event in actions if event.get("action") == "collect" and event.get("success")
+    ]
+    used = [event for event in events if event.get("type") == "resource_used"]
+    relocation_step = int(scenario["relocation_step"])
+    virtual_energy_spent = sum(int(event.get("virtual_cost", 0)) for event in actions)
+    initial_capacity = sum(int(site[2]) for site in world.config.resource_sites)
+    capacity_added = sum(
+        int(event.get("capacity_added", 0))
+        for event in events
+        if event.get("type") in {"environment_changed", "resource_regenerated"}
+    )
+    discarded = sum(
+        int(event.get("discarded_units", 0))
+        for event in events
+        if event.get("type") == "environment_changed"
+    )
+    remaining_patch = sum(int(state["units"]) for state in world.resource_state.values())
+    remaining_inventory = sum(sum(agent.inventory.values()) for agent in world.agents.values())
+    consumed = sum(int(event["units"]) for event in used)
+    active_information = sum(
+        active
+        for agent in world.agents.values()
+        for _fact, active in agent.memory.current_entries(world.step_index)
+    )
+    stale_information = sum(
+        not active
+        for agent in world.agents.values()
+        for _fact, active in agent.memory.current_entries(world.step_index)
+    )
+    message_receiver_ids = {
+        str(event["receiver"]) for event in messages_received if event.get("valid")
+    }
+    collections_after_receipt = sum(
+        event["agent"] in message_receiver_ids
+        and any(
+            prior.get("type") == "message_received"
+            and prior.get("receiver") == event["agent"]
+            and prior.get("valid")
+            and prior["step"] <= event["step"]
+            for prior in events
+        )
+        for event in collected
+    )
+    return {
+        "steps": world.step_index,
+        "resource_collected": len(collected),
+        "resource_collected_before_change": sum(
+            event["step"] < relocation_step for event in collected
         ),
-        "message_count": len(messages),
-        "communication_rate_per_agent_step": len(messages) / (steps * len(agent_ids)),
+        "resource_collected_after_change": sum(
+            event["step"] >= relocation_step for event in collected
+        ),
+        "resource_used": consumed,
+        "resource_remaining": remaining_patch,
+        "resource_in_inventory": remaining_inventory,
+        "resource_discarded": discarded,
+        "resource_capacity_initial": initial_capacity,
+        "resource_capacity_added": capacity_added,
+        "resource_capacity_total": initial_capacity + capacity_added,
+        "resource_conservation_error": initial_capacity
+        + capacity_added
+        - remaining_patch
+        - remaining_inventory
+        - consumed
+        - discarded,
         "energy_remaining": {key: agent.energy for key, agent in world.agents.items()},
-        "resource_remaining": int(world.resource_state["resource-0"]["units"]),
-        "agent_positions": {key: agent.node for key, agent in world.agents.items()},
-        "information_state_sizes": {
-            key: len(agent.memory.semantic) for key, agent in world.agents.items()
-        },
-        "message_payload_bytes": sum(
-            len(json.dumps(item["payload"]).encode("utf-8")) for item in messages
+        "virtual_energy_spent": virtual_energy_spent,
+        "collection_per_virtual_energy": (
+            len(collected) / virtual_energy_spent if virtual_energy_spent else None
         ),
-        "information_influenced_navigation_count": sum(
+        "active_agent_steps": sum(event.get("energy", 0) > 0 for event in actions),
+        "active_information_entries": active_information,
+        "stale_information_entries": stale_information,
+        "message_proposals": sum(event.get("action") == "communicate" for event in actions),
+        "messages_sent": len(messages_sent),
+        "messages_received": len(messages_received),
+        "valid_messages_received": sum(bool(event.get("valid")) for event in messages_received),
+        "invalid_messages_received": sum(
+            not bool(event.get("valid")) for event in messages_received
+        ),
+        "message_payload_bytes": sum(int(event.get("payload_bytes", 0)) for event in messages_sent),
+        "message_virtual_energy_cost": sum(
+            int(event.get("virtual_cost", 0)) for event in messages_sent
+        ),
+        "navigation_from_received_information": sum(
             event.get("action") == "navigate" and event.get("knowledge_sender") is not None
             for event in actions
         ),
+        "collections_by_valid_message_receiver": collections_after_receipt,
+        "agent_positions": {key: agent.node for key, agent in world.agents.items()},
+        "agent_q_entries": {key: len(agent.q_values) for key, agent in world.agents.items()},
+        "agent_experience_counts": {
+            key: len(agent.experiences) for key, agent in world.agents.items()
+        },
+        "learning_update_events": sum(event.get("type") == "learning_update" for event in events),
     }
+
+
+def run_e03b_world(
+    seed: int, condition: str, steps: int = 24, persist: bool = True
+) -> dict[str, Any]:
+    """Train in one episode, then evaluate the learned/frozen policy in a new scenario."""
+    conditions = {
+        "learned_silent",
+        "frozen_silent",
+        "learned_autonomous",
+        "frozen_autonomous",
+        "predefined_reference",
+        "content_truthful",
+        "content_randomized",
+        "oracle",
+    }
+    if seed < 0 or steps < 8 or condition not in conditions:
+        raise ValueError("invalid integrated E03B seed, condition, or horizon")
+    started = time.perf_counter()
+    cpu_started = time.process_time()
+    learned = condition in {"learned_silent", "learned_autonomous"}
+    training, training_scenario = _e03b_world(seed, condition, steps, policy_updates=learned)
+    evaluation_seed = _derive_experiment_seed(seed, "e03b-heldout-evaluation")
+    evaluation, evaluation_scenario = _e03b_world(
+        evaluation_seed,
+        condition,
+        steps,
+        policy_updates=False,
+    )
+    if learned:
+        for agent_id in evaluation.config.agent_ids:
+            trained = training.agents[agent_id].policy
+            evaluated = evaluation.agents[agent_id].policy
+            if hasattr(trained, "q_values") and hasattr(evaluated, "q_values"):
+                evaluated.q_values.update(trained.q_values)
+    train_metrics = _e03b_metrics(training, training_scenario)
+    eval_metrics = _e03b_metrics(evaluation, evaluation_scenario)
     result: dict[str, Any] = {
         "condition": condition,
-        "agents": len(agent_ids),
-        "agent_ids": list(agent_ids),
-        "config": asdict(config),
-        "initial_agent_nodes": scenario["initial_positions"],
-        "initial_resource_location": "node-1",
-        "resource_location": scenario["relocation_target"],
-        "resource_capacity_total": 3,
+        "event_schema_version": 4,
+        "agents": len(evaluation.config.agent_ids),
+        "agent_ids": list(evaluation.config.agent_ids),
+        "training_seed": seed,
+        "evaluation_seed": evaluation_seed,
+        "config": asdict(evaluation.config),
         "hypothesis": (
-            "individual memory and authorized communication may affect resource access "
-            "after relocation"
+            "distributed local knowledge may change held-out resource access through communication"
         ),
-        "scenario": scenario,
-        "metrics": metrics,
-        "events": world.events,
+        "training": {"scenario": training_scenario, "metrics": train_metrics},
+        "evaluation": {"scenario": evaluation_scenario, "metrics": eval_metrics},
+        "scenario": evaluation_scenario,
+        "metrics": eval_metrics,
+        "events": evaluation.events,
         "controls": sorted(conditions),
         "control_definition": {
-            "predefined_reference": (
-                "fixed local-observation rule: collect, navigate, communicate, then move"
+            "learned": (
+                "Q updates occur online during training; parameters are frozen "
+                "in a distinct evaluation episode"
             ),
-            "oracle": (
-                "privileged external action controller knows current resource location; "
-                "no receiver sensor access"
+            "frozen": (
+                "Q updates are disabled during training and evaluation; owner memory still "
+                "changes with observations and messages"
+            ),
+            "predefined_reference": "fixed local-observation rule; not learned",
+            "content_truthful": (
+                "external controlled intervention sends direct observed facts to distinct receivers"
             ),
             "content_randomized": (
-                "channel replaces location content using the independent channel RNG"
+                "same controlled schedule; channel independently randomizes payload location"
             ),
+            "oracle": "privileged external action controller knows the current resource location",
         },
         "interpretation_limit": (
-            "condition labels identify configured interventions; no emergent behavior claim"
+            "message counts and provenance associations alone do not establish causal "
+            "learning or emergence"
         ),
     }
     if persist:
         artifact = _write_run(
             "goal-03",
-            "e03b-integrated",
+            "e03b-stabilized",
             seed,
-            {"condition": condition, "steps": steps, "scenario": scenario},
+            {
+                "condition": condition,
+                "steps_per_episode": steps,
+                "training_scenario": training_scenario,
+                "evaluation_scenario": evaluation_scenario,
+            },
             result,
             started,
             f"e03b-{condition}-{seed}-{uuid.uuid4().hex[:8]}",

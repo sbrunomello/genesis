@@ -858,10 +858,11 @@ def main() -> None:
             config = replace(config, device=args.device)
         device = resolve_device(config.device)
         run_id = f"e01-{uuid.uuid4().hex[:12]}"
+        checkpoint_run_dir = args.checkpoint_dir / run_id
         rows: list[GroupResult] = []
         for seed in config.seeds:
             logger.info("seed_started", extra={"fields": {"seed": seed, "device": str(device)}})
-            rows.extend(run_seed(config, seed, device, args.checkpoint_dir / f"e01-seed-{seed}.pt"))
+            rows.extend(run_seed(config, seed, device, checkpoint_run_dir / f"seed-{seed}.pt"))
         payload = {
             **config.to_dict(),
             "run_id": run_id,

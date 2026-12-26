@@ -62,8 +62,10 @@ def test_world_delegates_action_and_learning_to_injected_policy() -> None:
 
     world = SharedWorld(WorldConfig(seed=5), policy_factory=make_policy)
     world.step()
+    assert all(policy.actions == 1 and policy.updates == 0 for policy in policies.values())
+    world.step()
 
-    assert all(policy.actions == policy.updates == 1 for policy in policies.values())
+    assert all(policy.actions == 2 and policy.updates == 1 for policy in policies.values())
 
 
 def test_simultaneous_collection_resolves_once_in_stable_agent_order() -> None:
@@ -190,6 +192,31 @@ def test_world_configuration_rejects_invalid_resource_and_limits() -> None:
         WorldConfig(seed=0, resource_sites=(("resource", "outside", 1),))
     with pytest.raises(ValueError, match="max_steps"):
         WorldConfig(seed=0, max_steps=100_001)
+
+
+def test_world_rejects_event_limit_before_mutating_a_round() -> None:
+    world = SharedWorld(WorldConfig(seed=0, max_event_records=1))
+    before = world.to_document()
+    with pytest.raises(RuntimeError, match="event retention"):
+        world.step()
+    assert world.to_document() == before
+
+
+def test_v2_snapshot_configuration_migrates_to_explicit_communication_mode() -> None:
+    world = SharedWorld(WorldConfig(seed=6, communication_enabled=False))
+    document = world.to_document()
+    document["format_version"] = 2
+    document["config"].pop("communication_mode")
+    document["config"]["communication_enabled"] = False
+    document["config"].pop("max_policy_experiences")
+    document["config"].pop("max_q_entries")
+    document["config"].pop("max_inventory_units_per_resource")
+    document["config"].pop("max_event_records")
+    document.pop("pending_transitions")
+
+    restored = SharedWorld.from_document(document)
+    assert restored.config.communication_mode == "disabled"
+    assert restored.step_index == world.step_index
 
 
 @pytest.mark.integration

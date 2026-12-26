@@ -32,7 +32,9 @@ def main() -> None:
         "--condition",
         choices=(
             "learned_silent",
+            "frozen_silent",
             "learned_autonomous",
+            "frozen_autonomous",
             "predefined_reference",
             "content_truthful",
             "content_randomized",
@@ -195,6 +197,9 @@ def _view_document(
             result.get("initial_agent_nodes", {}),
             result.get("initial_resource_location", result.get("resource_location", "node-0")),
             int(result.get("resource_capacity_total", 0)),
+            learning_state_available=(
+                int(result.get("event_schema_version", result.get("format_version", 0))) >= 4
+            ),
         )
         agent_locations = state["agent_locations"]
         agent_energy = state["agent_energy"]
@@ -202,18 +207,18 @@ def _view_document(
         visible = events[: cursor["value"]]
         for event in visible:
             if event["type"] == "observation":
-                payload = event.get("payload") or {
-                    "subject": event.get("resource"),
-                    "relation": "located_at",
-                    "value": event.get("node", event.get("location")),
-                }
-                visible_memories[event["agent"]].append(payload)
-            elif event["type"] in {"message", "message_received"}:
+                payloads = event.get("payload") or [
+                    {
+                        "subject": event.get("resource"),
+                        "relation": "located_at",
+                        "value": event.get("node", event.get("location")),
+                    }
+                ]
+                if isinstance(payloads, dict):
+                    payloads = [payloads]
+                visible_memories[event["agent"]].extend(payloads)
+            elif event["type"] == "message_received" and event.get("valid", True):
                 visible_memories[event["receiver"]].append(event["payload"])
-            elif event["type"] == "message_sent":
-                pass
-        active_resource_location = state["resource_location"]
-        resource_units = state["resource_units"]
         node_ids = list(config.get("nodes", [f"node-{i}" for i in range(max(2, len(agent_ids)))]))
         canvas_width = max(600, canvas.winfo_width())
         center_x = canvas_width / 2
@@ -235,11 +240,17 @@ def _view_document(
                 x - 28, y - 28, x + 28, y + 28, outline="#8191a8", fill="#1d293a", width=2
             )
             canvas.create_text(x, y, text=f"N{i}", fill="white", font=("Segoe UI", 11, "bold"))
-            if node == active_resource_location and resource_units > 0:
-                canvas.create_oval(
-                    x + 17, y - 29, x + 29, y - 17, outline="#73e0ad", fill="#73e0ad"
-                )
             canvas.create_text(x, y + 39, text=node, fill="#b9c8dc")
+            colocated_resources = [
+                item
+                for item in state["resources"].values()
+                if item["node"] == node and item["units"] > 0
+            ]
+            for resource_index, _resource in enumerate(colocated_resources):
+                marker_y = y - 27 + resource_index * 9
+                canvas.create_oval(
+                    x + 17, marker_y, x + 26, marker_y + 9, outline="#73e0ad", fill="#73e0ad"
+                )
             colocated = [agent_id for agent_id in agent_ids if agent_locations[agent_id] == node]
             for agent_index, individual_id in enumerate(colocated):
                 dot_x = x + (agent_index - (len(colocated) - 1) / 2) * 22
@@ -258,7 +269,10 @@ def _view_document(
             22,
             24,
             anchor="w",
-            text=f"Resource · {active_resource_location} · {resource_units} units",
+            text="Resources · "
+            + ", ".join(
+                f"{key}@{item['node']}:{item['units']}" for key, item in state["resources"].items()
+            ),
             fill="#73e0ad",
         )
         feed.delete(0, tk.END)
@@ -279,30 +293,53 @@ def _view_document(
             q_entries = len(live_world.agents[agent_id].q_values)
             experience_count = len(live_world.agents[agent_id].experiences)
         else:
-            q_entries = int(result.get("agent_q_entries", {}).get(agent_id, 0))
-            experience_count = int(result.get("agent_experience_counts", {}).get(agent_id, 0))
+            q_entries = state["agent_q_entries"].get(agent_id, 0)
+            experience_count = state["agent_experience_counts"].get(agent_id, 0)
+        q_label = "not recorded in this snapshot format" if q_entries is None else str(q_entries)
+        experience_label = (
+            "not recorded in this snapshot format"
+            if experience_count is None
+            else str(experience_count)
+        )
         detail.insert(
             tk.END,
-            f"\nLearning state\nQ state-actions: {q_entries}\n"
-            f"Recorded experiences: {experience_count}\n",
+            f"\nLearning state\nQ state-actions: {q_label}\n"
+            f"Recorded experiences: {experience_label}\n",
         )
+        inventory = state["agent_inventory"].get(agent_id, {})
+        detail.insert(tk.END, f"Inventory: {inventory or 'empty'}\n")
         for memory in visible_memories[agent_id]:
+            valid_until = memory.get("valid_until_step")
+            current_validity = (
+                "unknown"
+                if valid_until is None
+                else "active"
+                if cursor["step"] <= int(valid_until)
+                else "expired"
+            )
             detail.insert(
-                tk.END, f"{memory.get('subject')} {memory.get('relation')} {memory.get('value')}\n"
+                tk.END,
+                f"{memory.get('subject')} {memory.get('relation')} {memory.get('value')}\n"
+                f"  source={memory.get('source', 'legacy')} direct={memory.get('direct', False)} "
+                f"sender={memory.get('source_agent')} observed={memory.get('observed_step')} "
+                f"received={memory.get('received_step')} valid_until={valid_until} "
+                f"status={current_validity}\n",
             )
         detail.insert(tk.END, "\nRecent experiences\n")
         for event in history[-12:]:
             detail.insert(tk.END, json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
         detail.configure(state="disabled")
-        resource_capacity = int(result.get("resource_capacity_total", 0))
+        resource_capacity = sum(item["capacity_total"] for item in state["resources"].values())
+        resource_units = sum(item["units"] for item in state["resources"].values())
         collected_so_far = sum(
             event.get("action") == "collect" and event.get("success") is True for event in visible
         )
-        messages_so_far = sum(event.get("type") in {"message", "message_sent"} for event in visible)
+        messages_sent = sum(event.get("type") == "message_sent" for event in visible)
+        messages_received = sum(event.get("type") == "message_received" for event in visible)
         status.config(
             text=(
                 f"Step {cursor['step']} · {cursor['value']} events · "
-                f"{messages_so_far} messages · "
+                f"sent {messages_sent} · received {messages_received} · "
                 f"resource {resource_units}/{resource_capacity} · collected {collected_so_far}"
             )
         )
@@ -379,7 +416,7 @@ def _view_document(
 
 def _normalize_world_document(document: dict[str, Any]) -> dict[str, Any]:
     """Adapt a checkpoint to the common replay-view fields without exposing future events."""
-    if document.get("format_version") not in {2, 3} or "resource_state" not in document:
+    if document.get("format_version") not in {2, 3, 4} or "resource_state" not in document:
         return document
     config = document["config"]
     return {
@@ -409,6 +446,7 @@ def _reduce_world_events(
     initial_agent_nodes: dict[str, str],
     initial_resource_location: str,
     resource_capacity: int,
+    learning_state_available: bool = True,
 ) -> dict[str, Any]:
     """Purely reduce an event prefix into the world state visible at that time."""
     agent_ids = list(config.get("agent_ids", initial_agent_nodes))
@@ -416,25 +454,99 @@ def _reduce_world_events(
         agent: initial_agent_nodes.get(agent, f"node-{i}") for i, agent in enumerate(agent_ids)
     }
     energy = {agent: int(config.get("initial_energy", 10)) for agent in agent_ids}
-    resource_location = initial_resource_location
-    units = resource_capacity
+    inventory: dict[str, dict[str, int]] = {agent: {} for agent in agent_ids}
+    resource_sites = config.get("resource_sites", ())
+    resources: dict[str, dict[str, int | str]] = {
+        str(resource_id): {
+            "node": str(node),
+            "units": int(units),
+            "capacity_total": int(units),
+            "discarded": 0,
+        }
+        for resource_id, node, units in resource_sites
+    }
+    if not resources:
+        resources["resource-0"] = {
+            "node": initial_resource_location,
+            "units": resource_capacity,
+            "capacity_total": resource_capacity,
+            "discarded": 0,
+        }
+    q_entries: dict[str, int | None] = {agent: 0 for agent in agent_ids}
+    experience_counts: dict[str, int | None] = {agent: 0 for agent in agent_ids}
+    if not learning_state_available:
+        q_entries = {agent: None for agent in agent_ids}
+        experience_counts = {agent: None for agent in agent_ids}
+    messages_sent = 0
+    messages_received = 0
     for event in events[:count]:
         if event.get("type") == "environment_changed":
-            resource_location = str(event.get("location", event.get("node", resource_location)))
-            units = int(event.get("units", event.get("resource_units", units)))
+            resource_id = str(event.get("resource", next(iter(resources))))
+            item = resources.setdefault(
+                resource_id,
+                {
+                    "node": str(event.get("previous_node", "")),
+                    "units": 0,
+                    "capacity_total": 0,
+                    "discarded": 0,
+                },
+            )
+            item["node"] = str(event.get("node", event.get("location", item["node"])))
+            item["units"] = int(event.get("units", event.get("resource_units", item["units"])))
+            item["capacity_total"] = int(item["capacity_total"]) + int(
+                event.get("capacity_added", event.get("units", 0))
+            )
+            item["discarded"] = int(item["discarded"]) + int(event.get("discarded_units", 0))
+        elif event.get("type") == "resource_regenerated":
+            resource_id = str(event["resource"])
+            item = resources[resource_id]
+            item["units"] = int(event.get("remaining", int(item["units"]) + int(event["units"])))
+            item["capacity_total"] = int(item["capacity_total"]) + int(
+                event.get("capacity_added", event["units"])
+            )
+        elif event.get("type") in {"resource_collection_batch", "resource_collected"}:
+            resource_id = str(event.get("resource", next(iter(resources))))
+            if resource_id in resources:
+                resources[resource_id]["units"] = int(
+                    event.get("remaining", resources[resource_id]["units"])
+                )
+        elif event.get("type") == "resource_used":
+            agent = str(event["agent"])
+            resource_id = str(event["resource"])
+            inventory[agent][resource_id] = max(
+                0, inventory[agent].get(resource_id, 0) - int(event["units"])
+            )
         elif event.get("type") == "action":
-            agent = event.get("agent")
+            agent = str(event.get("agent"))
             if agent in locations:
                 locations[agent] = str(event.get("location", event.get("node", locations[agent])))
                 if "energy" in event:
                     energy[agent] = max(0, int(event["energy"]))
-        elif event.get("type") == "resource_collected":
-            units = max(0, int(event.get("remaining", units)))
+                if event.get("action") == "collect" and event.get("success") is True:
+                    resource_id = str(event["resource"])
+                    inventory[agent][resource_id] = inventory[agent].get(resource_id, 0) + 1
+        elif event.get("type") == "learning_update":
+            agent = str(event["agent"])
+            q_entries[agent] = int(event.get("q_entries", q_entries.get(agent) or 0))
+            experience_counts[agent] = int(
+                event.get("experience_count", experience_counts.get(agent) or 0)
+            )
+        elif event.get("type") == "message_sent":
+            messages_sent += 1
+        elif event.get("type") == "message_received":
+            messages_received += 1
+    first_resource = next(iter(resources.values()))
     return {
         "agent_locations": locations,
         "agent_energy": energy,
-        "resource_location": resource_location,
-        "resource_units": units,
+        "agent_inventory": inventory,
+        "resources": resources,
+        "resource_location": first_resource["node"],
+        "resource_units": first_resource["units"],
+        "agent_q_entries": q_entries,
+        "agent_experience_counts": experience_counts,
+        "messages_sent": messages_sent,
+        "messages_received": messages_received,
     }
 
 
