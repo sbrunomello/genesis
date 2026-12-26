@@ -41,7 +41,6 @@ def main() -> None:
         default="learned_autonomous",
     )
     e03b.add_argument("--steps", type=int, default=24)
-    e03b.add_argument("--persist", type=Path)
     legacy = commands.add_parser("e03b-legacy", help="reproduce the historical standalone E03B")
     legacy.add_argument("--seed", type=int, default=29)
     legacy.add_argument("--agents", type=int, default=4)
