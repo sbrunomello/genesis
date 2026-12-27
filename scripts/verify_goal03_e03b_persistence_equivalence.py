@@ -54,7 +54,8 @@ def verify() -> Path:
         for archived_run in reference_runs[condition]:
             seed = int(archived_run["seed"])
             artifact_path = ROOT / archived_run["artifact"]
-            expected = json.loads(artifact_path.read_text(encoding="utf-8"))
+            archived_artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+            expected = archived_artifact["result"]
             actual = run_e03b_world(seed, condition, steps=24, persist=False)
             compared += 1
             if actual != expected:
