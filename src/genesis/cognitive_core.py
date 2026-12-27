@@ -88,6 +88,11 @@ class IndividualMemory:
                     for fact_key in keys
                 },
                 "evicted_key": evicted_key,
+                "evicted_contradiction_position": (
+                    list(self.contradictions).index(evicted_key)
+                    if evicted_key is not None and evicted_key in self.contradictions
+                    else None
+                ),
             }
             self._transaction_log.append(record)
         if len(self.episodes) >= self.max_episodes:
@@ -166,6 +171,14 @@ class IndividualMemory:
                 restored.update(self.semantic)
                 self.semantic.clear()
                 self.semantic.update(restored)
+                old_position = record["evicted_contradiction_position"]
+                if old_position is not None and evicted_key in self.contradictions:
+                    items = list(self.contradictions.items())
+                    restored_item = next(item for item in items if item[0] == evicted_key)
+                    items = [item for item in items if item[0] != evicted_key]
+                    items.insert(min(old_position, len(items)), restored_item)
+                    self.contradictions.clear()
+                    self.contradictions.update(items)
         self._transaction_log = None
 
     def query(
@@ -218,11 +231,15 @@ class IndividualMemory:
             "max_contradictions_per_fact": self.max_contradictions_per_fact,
             "legacy_receive_overwrite": self.legacy_receive_overwrite,
             "episodes": [asdict(item) for item in self.episodes],
-            "semantic": [asdict(item) for _, item in sorted(self.semantic.items())],
+            # This list's order is the semantic eviction order. Keep it explicit in JSON.
+            "semantic": [asdict(item) for item in self.semantic.values()],
             "contradictions": {
                 f"{subject}\u001f{relation}": [asdict(item) for item in items]
                 for (subject, relation), items in self.contradictions.items()
             },
+            "contradiction_order": [
+                f"{subject}\u001f{relation}" for subject, relation in self.contradictions
+            ],
         }
 
     @classmethod
@@ -244,7 +261,18 @@ class IndividualMemory:
             memory.semantic = dict(list(serialized_semantic.items())[-memory.max_semantic_facts :])
         raw_contradictions = document.get("contradictions", {})
         if isinstance(raw_contradictions, dict):
-            for key, items in raw_contradictions.items():
+            order = document.get("contradiction_order")
+            if order is not None:
+                if not isinstance(order, list):
+                    raise ValueError("memory snapshot contradiction order must be a sequence")
+                ordered_keys = [str(key) for key in order]
+                raw_keys = {str(key) for key in raw_contradictions}
+                if len(ordered_keys) != len(set(ordered_keys)) or set(ordered_keys) != raw_keys:
+                    raise ValueError("memory snapshot contradiction order does not match entries")
+            else:
+                ordered_keys = [str(key) for key in raw_contradictions]
+            for key in ordered_keys:
+                items = raw_contradictions[key]
                 subject, relation = str(key).split("\u001f", 1)
                 memory.contradictions[(subject, relation)] = [
                     _observation_from_document(raw) for raw in items

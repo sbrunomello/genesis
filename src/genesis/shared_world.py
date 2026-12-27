@@ -20,7 +20,7 @@ from genesis.cognitive_core import IndividualMemory, Observation
 from genesis.tabular_policy import IndividualPolicy, TabularQPolicy
 from genesis.world_contracts import AgentAction, KnownFact, VisibleResource, WorldObservation
 
-SNAPSHOT_VERSION = 4
+SNAPSHOT_VERSION = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -864,6 +864,7 @@ class SharedWorld:
             "config": asdict(self.config),
             "step_index": self.step_index,
             "resource_state": self.resource_state,
+            "resource_order": list(self.resource_state),
             "initial_agent_nodes": {
                 agent_id: (
                     self.config.starting_nodes[index]
@@ -877,11 +878,13 @@ class SharedWorld:
                     "node": agent.node,
                     "energy": agent.energy,
                     "inventory": agent.inventory,
+                    "inventory_order": list(agent.inventory),
                     "memory": agent.memory.to_document(),
                     "policy": agent.policy.to_document(),
                 }
                 for agent_id, agent in self.agents.items()
             },
+            "agent_order": list(self.agents),
             "events": self.events,
             "pending_messages": _json_compatible(self._pending_messages),
             "pending_transitions": {
@@ -892,20 +895,43 @@ class SharedWorld:
                 }
                 for agent_id, (observation, action, reward) in self._pending_transitions.items()
             },
+            "pending_transition_order": list(self._pending_transitions),
             "rng_states": {
                 "environment": self.environment_rng.getstate(),
                 "intervention": self.intervention_rng.getstate(),
                 "communication": self.communication_rng.getstate(),
                 "conflict": self.conflict_rng.getstate(),
                 "policies": {key: rng.getstate() for key, rng in self.policy_rngs.items()},
+                "policy_order": list(self.policy_rngs),
             },
         }
 
     @classmethod
     def from_document(cls, document: dict[str, Any]) -> SharedWorld:
         snapshot_version = document.get("format_version")
-        if snapshot_version not in {2, 3, SNAPSHOT_VERSION}:
+        if snapshot_version not in {2, 3, 4, SNAPSHOT_VERSION}:
             raise ValueError("unsupported shared-world snapshot version")
+        if snapshot_version == SNAPSHOT_VERSION:
+            if any(
+                key not in document
+                for key in (
+                    "resource_order",
+                    "agent_order",
+                    "pending_transition_order",
+                )
+            ):
+                raise ValueError("version-5 snapshot is missing explicit world order metadata")
+            rng_document = document.get("rng_states")
+            if not isinstance(rng_document, dict) or "policy_order" not in rng_document:
+                raise ValueError("version-5 snapshot is missing policy RNG order metadata")
+            for agent_document in document.get("agents", {}).values():
+                if (
+                    "inventory_order" not in agent_document
+                    or "q_value_entries" not in agent_document.get("policy", {})
+                    or "contradiction_order" not in agent_document.get("memory", {})
+                    or not isinstance(agent_document.get("memory", {}).get("semantic"), list)
+                ):
+                    raise ValueError("version-5 agent snapshot is missing order metadata")
         raw = dict(document["config"])
         if "communication_mode" not in raw:
             old_enabled = raw.pop("communication_enabled", True)
@@ -926,16 +952,28 @@ class SharedWorld:
         world.step_index = int(document["step_index"])
         if not 0 <= world.step_index <= config.max_steps:
             raise ValueError("snapshot step is outside configured limits")
+        raw_resources = document["resource_state"]
+        resource_order = _ordered_mapping_keys(
+            document.get("resource_order"), raw_resources, "resource"
+        )
         world.resource_state = {
-            str(key): {"node": str(value["node"]), "units": int(value["units"])}
-            for key, value in document["resource_state"].items()
+            str(key): {
+                "node": str(raw_resources[key]["node"]),
+                "units": int(raw_resources[key]["units"]),
+            }
+            for key in resource_order
         }
         if set(world.resource_state) != {item[0] for item in config.resource_sites}:
             raise ValueError("snapshot resources do not match configuration")
         for resource in world.resource_state.values():
             if str(resource["node"]) not in config.nodes or not 0 <= int(resource["units"]) <= 1000:
                 raise ValueError("snapshot contains invalid resource state")
-        for agent_id, raw_agent in document["agents"].items():
+        agent_order = _ordered_mapping_keys(
+            document.get("agent_order"), document["agents"], "agent"
+        )
+        world.agents.clear()
+        for agent_id in agent_order:
+            raw_agent = document["agents"][agent_id]
             node = str(raw_agent["node"])
             energy = int(raw_agent["energy"])
             if node not in config.nodes or not 0 <= energy <= config.energy_capacity:
@@ -959,9 +997,11 @@ class SharedWorld:
                 )
                 for item in raw_agent.get("memory_episodes", []):
                     memory.observe(Observation(**item))
-            inventory = {
-                str(key): int(value) for key, value in raw_agent.get("inventory", {}).items()
-            }
+            raw_inventory = raw_agent.get("inventory", {})
+            inventory_order = _ordered_mapping_keys(
+                raw_agent.get("inventory_order"), raw_inventory, "inventory"
+            )
+            inventory = {str(key): int(raw_inventory[key]) for key in inventory_order}
             if any(
                 key not in world.resource_state or value < 0 for key, value in inventory.items()
             ):
@@ -991,13 +1031,17 @@ class SharedWorld:
             )
         world.events = list(document["events"])
         world._pending_messages = list(document["pending_messages"])
+        raw_transitions = document.get("pending_transitions", {})
+        transition_order = _ordered_mapping_keys(
+            document.get("pending_transition_order"), raw_transitions, "pending transition"
+        )
         world._pending_transitions = {
             str(agent_id): (
-                _observation_state_from_document(item["observation"]),
-                _action_from_document(item["action"]),
-                float(item["reward"]),
+                _observation_state_from_document(raw_transitions[agent_id]["observation"]),
+                _action_from_document(raw_transitions[agent_id]["action"]),
+                float(raw_transitions[agent_id]["reward"]),
             )
-            for agent_id, item in document.get("pending_transitions", {}).items()
+            for agent_id in transition_order
         }
         if "rng_states" in document:
             states = document["rng_states"]
@@ -1005,8 +1049,11 @@ class SharedWorld:
             world.intervention_rng.setstate(_nested_tuple(states["intervention"]))
             world.communication_rng.setstate(_nested_tuple(states["communication"]))
             world.conflict_rng.setstate(_nested_tuple(states["conflict"]))
-            for key, state in states["policies"].items():
-                world.policy_rngs[str(key)].setstate(_nested_tuple(state))
+            policy_order = _ordered_mapping_keys(
+                states.get("policy_order"), states["policies"], "policy RNG"
+            )
+            for key in policy_order:
+                world.policy_rngs[str(key)].setstate(_nested_tuple(states["policies"][key]))
         elif "rng_state" in document:  # preserved for the historical v2 compatibility path
             world.rng.setstate(_nested_tuple(document["rng_state"]))
         return world
@@ -1048,7 +1095,7 @@ class SharedWorld:
             raise ValueError("shared-world snapshot hash does not match its manifest")
         document = json.loads(data)
         world = cls.from_document(document)
-        if manifest.get("format_version") not in {2, 3, SNAPSHOT_VERSION}:
+        if manifest.get("format_version") not in {2, 3, 4, SNAPSHOT_VERSION}:
             raise ValueError("unsupported snapshot manifest version")
         if world.run_id != manifest["run_id"] or world.step_index != manifest["step_index"]:
             raise ValueError("snapshot identity does not match its manifest")
@@ -1072,6 +1119,19 @@ def _default_policy(_agent_id: str, config: WorldConfig) -> IndividualPolicy:
 def _derive_seed(seed: int, stream: str) -> int:
     digest = hashlib.sha256(f"genesis-world:{seed}:{stream}".encode()).digest()
     return int.from_bytes(digest[:8], "big")
+
+
+def _ordered_mapping_keys(raw_order: object, mapping: dict[str, Any], label: str) -> list[str]:
+    """Validate explicit sequence metadata, or retain legacy parsed mapping order."""
+    if raw_order is None:
+        return [str(key) for key in mapping]
+    if not isinstance(raw_order, list):
+        raise ValueError(f"snapshot {label} order must be a sequence")
+    order = [str(key) for key in raw_order]
+    mapping_keys = {str(key) for key in mapping}
+    if len(order) != len(set(order)) or set(order) != mapping_keys:
+        raise ValueError(f"snapshot {label} order does not match its entries")
+    return order
 
 
 def _nested_tuple(value: Any) -> Any:

@@ -45,6 +45,9 @@ class TabularQPolicy:
     q_values: dict[str, float] = field(default_factory=dict)
     experiences: list[dict[str, Any]] = field(default_factory=list)
     _transaction_log: list[dict[str, Any]] | None = field(default=None, init=False, repr=False)
+    _transaction_decision_count: int | None = field(default=None, init=False, repr=False)
+    _transaction_learned_q_decision_count: int | None = field(default=None, init=False, repr=False)
+    _transaction_new_state_visits: list[str] = field(default_factory=list, init=False, repr=False)
     decision_count: int = field(default=0, init=False)
     learned_q_decision_count: int = field(default=0, init=False)
     learned_q_state_visits: set[str] = field(default_factory=set, init=False, repr=False)
@@ -132,7 +135,10 @@ class TabularQPolicy:
         self.decision_count += 1
         if has_learned_values:
             self.learned_q_decision_count += 1
-            self.learned_q_state_visits.add(state)
+            if state not in self.learned_q_state_visits:
+                self.learned_q_state_visits.add(state)
+                if self._transaction_log is not None:
+                    self._transaction_new_state_visits.append(state)
         if rng.random() < self.exploration_rate:
             selected = rng.choice(available)
         else:
@@ -242,10 +248,16 @@ class TabularQPolicy:
         if self._transaction_log is not None:
             raise RuntimeError("policy transaction is already active")
         self._transaction_log = []
+        self._transaction_decision_count = self.decision_count
+        self._transaction_learned_q_decision_count = self.learned_q_decision_count
+        self._transaction_new_state_visits = []
 
     def commit_transaction(self) -> None:
         """Discard undo records after the containing world round commits."""
         self._transaction_log = None
+        self._transaction_decision_count = None
+        self._transaction_learned_q_decision_count = None
+        self._transaction_new_state_visits = []
 
     def rollback_transaction(self) -> None:
         """Undo Q and experience changes made since begin_transaction."""
@@ -269,7 +281,16 @@ class TabularQPolicy:
                 removed = record["removed_experiences"]
                 if removed:
                     self.experiences[0:0] = removed
+        if self._transaction_decision_count is not None:
+            self.decision_count = self._transaction_decision_count
+        if self._transaction_learned_q_decision_count is not None:
+            self.learned_q_decision_count = self._transaction_learned_q_decision_count
+        for state_key in reversed(self._transaction_new_state_visits):
+            self.learned_q_state_visits.discard(state_key)
         self._transaction_log = None
+        self._transaction_decision_count = None
+        self._transaction_learned_q_decision_count = None
+        self._transaction_new_state_visits = []
 
     def to_document(self) -> dict[str, Any]:
         return {
@@ -285,17 +306,33 @@ class TabularQPolicy:
             "max_experiences": self.max_experiences,
             "learning_enabled": self.learning_enabled,
             "q_values": self.q_values,
+            "q_value_entries": [[key, value] for key, value in self.q_values.items()],
             "experiences": self.experiences,
+            "decision_count": self.decision_count,
+            "learned_q_decision_count": self.learned_q_decision_count,
+            "learned_q_state_visits": sorted(self.learned_q_state_visits),
+            "learned_q_state_keys": sorted(self.learned_q_state_keys),
         }
 
     @classmethod
     def from_document(cls, document: dict[str, Any]) -> TabularQPolicy:
         if document.get("type") != "tabular_q":
             raise ValueError("unsupported individual policy snapshot type")
-        q_values = {str(key): float(value) for key, value in document["q_values"].items()}
+        raw_q_entries = document.get("q_value_entries")
+        if raw_q_entries is None:
+            q_values = {str(key): float(value) for key, value in document["q_values"].items()}
+        else:
+            if not isinstance(raw_q_entries, list) or any(
+                not isinstance(item, list) or len(item) != 2 for item in raw_q_entries
+            ):
+                raise ValueError("snapshot contains malformed ordered Q entries")
+            q_values = {str(item[0]): float(item[1]) for item in raw_q_entries}
+            legacy_values = {str(key): float(value) for key, value in document["q_values"].items()}
+            if len(q_values) != len(raw_q_entries) or q_values != legacy_values:
+                raise ValueError("snapshot ordered Q entries do not match the Q table")
         if any(not math.isfinite(value) for value in q_values.values()):
             raise ValueError("snapshot contains non-finite policy values")
-        return cls(
+        policy = cls(
             float(document["learning_rate"]),
             float(document["discount_factor"]),
             float(document["exploration_rate"]),
@@ -309,3 +346,19 @@ class TabularQPolicy:
             q_values,
             list(document["experiences"]),
         )
+        policy.decision_count = int(document.get("decision_count", 0))
+        policy.learned_q_decision_count = int(document.get("learned_q_decision_count", 0))
+        policy.learned_q_state_visits = {
+            str(item) for item in document.get("learned_q_state_visits", [])
+        }
+        policy.learned_q_state_keys = {
+            str(item) for item in document.get("learned_q_state_keys", [])
+        }
+        if (
+            policy.decision_count < 0
+            or not 0 <= policy.learned_q_decision_count <= policy.decision_count
+        ):
+            raise ValueError("snapshot contains invalid decision instrumentation")
+        if len(policy.learned_q_state_keys) > policy.max_q_entries:
+            raise ValueError("snapshot contains invalid learned-state instrumentation")
+        return policy
