@@ -56,7 +56,9 @@ def verify() -> Path:
             artifact_path = ROOT / archived_run["artifact"]
             archived_artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
             expected = archived_artifact["result"]
-            actual = run_e03b_world(seed, condition, steps=24, persist=False)
+            actual = json.loads(
+                json.dumps(run_e03b_world(seed, condition, steps=24, persist=False))
+            )
             compared += 1
             if actual != expected:
                 different = sorted(
