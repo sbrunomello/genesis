@@ -10,6 +10,8 @@
 
 **Goal 03 regression observation.** Re-ran the archived E03B persistence-equivalence verifier at commit `c04d3bd14927c5bcebb448796154a143222b723b` on CPU. All 160 condition/seed payloads exactly matched every historical result field, including metrics, scenarios, and events. The new run and manifest are under `results/evidence/goal-03/e03b-persistence-equivalence/e03b-persistence-equivalence-20261228T131622Z-ad7bf9ee/`; the prior historical artifacts were not modified.
 
+**Validation observation.** At commit `b56d2a4c66e5964141e168293fc3544473160aec`, the full project suite passed 118 tests. Ruff check, Ruff format check, MyPy, `pip check`, and `git diff --check` passed. The seven new deterministic tests check local genome, mutation, selection, independent offspring, and lifecycle-ledger contracts. They do not cover integrated dynamic-world action resolution, intergenerational message chains, or snapshot rollback.
+
 ## 2026-12-26 — Goal 03 persistence and transaction integrity
 
 **Observed defect and reproduction.** The clean starting point was commit `63d4c79e829510f55f8c54dc7da5b6e1834f317b`. With seed 8, Q capacity 2, and semantic memory capacity 2, the continuous world selected `move-right` for agent 2 at step 6, while the restored world selected `collect`. Sorted JSON object keys discarded insertion order that drives Q and memory eviction. A separate injected failure after action selection left policy decision instrumentation advanced even though the round clock and world state rolled back. A red regression run failed 23 tests for the expected order/counter persistence defects.
