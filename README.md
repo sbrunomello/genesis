@@ -1,6 +1,6 @@
 # Genesis
 
-Genesis is a local research platform for controlled artificial-life experiments. The [project charter](docs/project/charter.md) is the canonical scientific identity. Goal 01 contains E01, a short referential communication task. Goal 02 adds an experimental language model trained from random initialization, a tiny original starter corpus, a tokenizer, and persistent private individual memories. Goal 03 adds bounded continual-learning and collective-knowledge experiments, a resumable graph world with individual tabular-learning agents, and a read-only local event viewer.
+Genesis is a local research platform for controlled artificial-life experiments. The [project charter](docs/project/charter.md) is the canonical scientific identity. Goal 01 contains E01, a short referential communication task. Goal 02 adds an experimental language model trained from random initialization, a tiny original starter corpus, a tokenizer, and persistent private individual memories. Goal 03 adds bounded continual-learning and collective-knowledge experiments, a resumable graph world with individual tabular-learning agents, and a read-only local event viewer. Goal 04 is under development; its predeclared research protocol is in [E04](docs/experiments/E04.md).
 
 ## Quick start
 
@@ -91,6 +91,10 @@ E03A compares a frozen baseline, sequential neural updates, bounded replay, exac
 ```
 
 The viewer requires a desktop session and Tk support. E03A, E03B, and SharedWorld remain headless without it. Snapshot resume retains the original run ID and rejects hash mismatch or overwrite. Methods, controls, and limitations are documented in [E03](docs/experiments/E03.md).
+
+## Goal 04: digital evolution (in development)
+
+The current experimental primitives define a bounded versioned genome over existing Q-learning parameters, stable named seeds, exact inheritance when mutation is disabled, mutation records, independent offspring cognition, and a lifecycle ledger with explicit birth/death energy accounting. These primitives do not yet constitute an integrated dynamic `SharedWorld` mode, and no E04 research result is claimed. The [E04 protocol](docs/experiments/E04.md) defines the planned conditions and stop rules.
 
 Experiment artifacts are archived under `results/evidence/goal-<NN>/<experiment>/<run-id>/` with `scripts/archive_experiment.py`. Training summary JSON, periodic training/validation JSONL, test evaluation and vector plots are saved in `results/`; `lm-report` renders an HTML report. See the [evidence policy](docs/evidence-policy.md) and [Goal 01 recovery index](docs/goal-01-evidence.md).
 

@@ -1,5 +1,13 @@
 # Research log
 
+## 2026-12-28 — Goal 04 preparation and first inheritance primitives
+
+**Base observation.** PR #2 was confirmed merged into `main` at `27668f1c727d55d048a70e17994ee132dc2d39c5`. Required Goal 03 correction commit `48de53653510ffdf59d78bcfed10ee45a64b401c` is an ancestor of that merge. The clean local branch `feature/goal-04-evolution` was created from `origin/main`.
+
+**Protocol decision.** Added the E04A/B/C design before Goal 04 execution. It defines paired-run statistics, explicit extinction accounting, a smoke budget, and no-result status until implementation gates pass. The E04 document records that cultural-chain execution, integrated dynamic-world state, snapshot/rollback, and UI work are outstanding.
+
+**Implementation observation.** Added a version-1 genome for existing Q-learning rates, stable named seed derivation based on SHA-256, bounded per-gene mutation, independent child policy and memory creation, and a population ledger for eligibility, monotonic generated identities, age, death, and virtual energy transfer. Deterministic tests currently verify these local contracts. These are implementation checks only; they do not demonstrate population adaptation or cultural transmission.
+
 ## 2026-12-26 — Goal 03 persistence and transaction integrity
 
 **Observed defect and reproduction.** The clean starting point was commit `63d4c79e829510f55f8c54dc7da5b6e1834f317b`. With seed 8, Q capacity 2, and semantic memory capacity 2, the continuous world selected `move-right` for agent 2 at step 6, while the restored world selected `collect`. Sorted JSON object keys discarded insertion order that drives Q and memory eviction. A separate injected failure after action selection left policy decision instrumentation advanced even though the round clock and world state rolled back. A red regression run failed 23 tests for the expected order/counter persistence defects.
