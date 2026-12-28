@@ -411,3 +411,37 @@ def test_training_can_resume_from_optimizer_checkpoint(tmp_path) -> None:
             strict=True,
         )
     )
+
+
+def test_training_resume_rejects_changed_dataset_fingerprint(tmp_path) -> None:
+    config = ModelConfig(16, 8, 2, 1, 8, 16, 0.0)
+    model = GenesisLM(config)
+    checkpoint = tmp_path / "fingerprint.pt"
+    train_lm(
+        model,
+        list(range(16)) * 16,
+        list(range(16)) * 12,
+        1,
+        2,
+        0.001,
+        5,
+        torch.device("cpu"),
+        checkpoint,
+        tmp_path / "fingerprint.jsonl",
+        experiment_metadata={"dataset_sha256": "dataset-a", "tokenizer_sha256": "tokenizer-a"},
+    )
+    with pytest.raises(ValueError, match="dataset_sha256"):
+        train_lm(
+            model,
+            list(range(16)) * 16,
+            list(range(16)) * 12,
+            1,
+            2,
+            0.001,
+            5,
+            torch.device("cpu"),
+            checkpoint,
+            tmp_path / "fingerprint.jsonl",
+            resume=True,
+            experiment_metadata={"dataset_sha256": "dataset-b", "tokenizer_sha256": "tokenizer-a"},
+        )

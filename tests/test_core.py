@@ -9,6 +9,7 @@ import torch
 
 from genesis.checkpoint import load_checkpoint, save_checkpoint
 from genesis.cli import _write_e02_loss_plot
+from genesis.cli import main as cli_main
 from genesis.cognition import model_config_for_profile
 from genesis.config import ExperimentConfig, load_config
 from genesis.experiment import _mutual_information, resolve_device, run_seed, seed_everything
@@ -132,6 +133,43 @@ def test_checkpoint_round_trip(tmp_path) -> None:
         torch.equal(a, b)
         for a, b in zip(receiver.parameters(), loaded_receiver.parameters(), strict=True)
     )
+
+
+def test_checkpoint_save_refuses_to_replace_an_existing_run(tmp_path) -> None:
+    sender = Sender(4, 4, 8)
+    receiver = Receiver(4, 4, 8)
+    path = tmp_path / "run.pt"
+    save_checkpoint(path, sender, receiver, {"stimuli": 4, "symbols": 4, "hidden_size": 8})
+    previous = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        save_checkpoint(path, sender, receiver, {"stimuli": 4, "symbols": 4, "hidden_size": 8})
+    assert path.read_bytes() == previous
+
+
+def test_e01_cli_checkpoints_are_grouped_by_unique_run_id(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "genesis",
+            "run",
+            "--episodes",
+            "8",
+            "--seeds",
+            "5",
+            "6",
+            "--output",
+            str(tmp_path / "e01.sqlite3"),
+            "--checkpoint-dir",
+            str(tmp_path / "checkpoints"),
+        ],
+    )
+    cli_main()
+
+    run_directories = list((tmp_path / "checkpoints").glob("e01-*"))
+    assert len(run_directories) == 1
+    assert {path.name for path in run_directories[0].glob("*.pt")} == {"seed-5.pt", "seed-6.pt"}
 
 
 def test_mutual_information_bounds() -> None:

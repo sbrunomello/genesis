@@ -11,6 +11,11 @@
 - Keep Goal 02 data sources and generated corpus manifests traceable; project-authored starter data is CC0-1.0 and must not be represented as an external corpus.
 - Genesis LM inference must run with inference mode and must not mutate the shared base model. Individual memories remain owner-scoped in SQLite; memory retrieval does not constitute neural learning.
 - Preserve the E01 channel boundary: receivers may only observe authorized channel messages.
+- Treat [`docs/project/charter.md`](docs/project/charter.md) as the canonical statement of project purpose and scientific principles; consult it when changing research design instead of duplicating it here.
+- Keep simulation inputs architecture-independent. Policy observations contain only the agent's local sensors, owner-scoped current/historical memory, and messages delivered through an authorized channel.
+- Record semantic evidence with observation time, receipt time, source and validity; stale indirect evidence must not replace a newer direct observation.
+- Model communication as a selected, bounded, costly action with explicit recipient authorization and logged delivery. Keep autonomous communication separate from predefined and content-intervention controls.
+- World actions must be validated, resource amounts and energy must remain nonnegative, and event replay must derive temporal views only from events at or before the selected step.
 
 ## Scientific evidence and project history
 
