@@ -11,6 +11,7 @@ from genesis.evolution import (
     create_founder,
     mutate_genome,
     reproduce_asexually,
+    select_parent_ids,
 )
 from genesis.shared_world import WorldConfig
 from genesis.tabular_policy import TabularQPolicy
@@ -130,3 +131,11 @@ def test_population_limit_rejects_birth_without_charging_parent() -> None:
         is None
     )
     assert founder.agent.energy == 20
+
+
+def test_selection_uses_environmental_performance_or_random_control() -> None:
+    performance = {"candidate-a": 2.0, "candidate-b": 9.0, "candidate-c": 4.0}
+    selected = select_parent_ids(performance, 2, "performance", random.Random(1))
+    random_control = select_parent_ids(performance, 2, "random", random.Random(1))
+    assert selected == ("candidate-b", "candidate-c")
+    assert random_control == ("candidate-a", "candidate-c")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 from dataclasses import asdict, dataclass, field
 from typing import Literal
@@ -343,3 +344,28 @@ def reproduce_asexually(
     parent.descendants.append(child_id)
     parent.last_birth_step = birth_step
     return child
+
+
+def select_parent_ids(
+    performance: dict[str, float],
+    count: int,
+    method: Literal["performance", "random"],
+    rng: random.Random,
+) -> tuple[str, ...]:
+    """Select IDs using only the declared environmental score or random control."""
+    if count < 1 or count > len(performance):
+        raise ValueError("selection count must be within the candidate population")
+    if not performance or any(
+        not math.isfinite(value) or value < 0.0 for value in performance.values()
+    ):
+        raise ValueError("performance scores must be finite and non-negative")
+    if method == "random":
+        return tuple(rng.sample(list(performance), count))
+    if method != "performance":
+        raise ValueError("unsupported selection method")
+    return tuple(
+        agent_id
+        for agent_id, _score in sorted(performance.items(), key=lambda item: (-item[1], item[0]))[
+            :count
+        ]
+    )

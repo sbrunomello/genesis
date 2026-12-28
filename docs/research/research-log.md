@@ -8,6 +8,8 @@
 
 **Implementation observation.** Added a version-1 genome for existing Q-learning rates, stable named seed derivation based on SHA-256, bounded per-gene mutation, independent child policy and memory creation, and a population ledger for eligibility, monotonic generated identities, age, death, and virtual energy transfer. Deterministic tests currently verify these local contracts. These are implementation checks only; they do not demonstrate population adaptation or cultural transmission.
 
+**Goal 03 regression observation.** Re-ran the archived E03B persistence-equivalence verifier at commit `c04d3bd14927c5bcebb448796154a143222b723b` on CPU. All 160 condition/seed payloads exactly matched every historical result field, including metrics, scenarios, and events. The new run and manifest are under `results/evidence/goal-03/e03b-persistence-equivalence/e03b-persistence-equivalence-20261228T131622Z-ad7bf9ee/`; the prior historical artifacts were not modified.
+
 ## 2026-12-26 — Goal 03 persistence and transaction integrity
 
 **Observed defect and reproduction.** The clean starting point was commit `63d4c79e829510f55f8c54dc7da5b6e1834f317b`. With seed 8, Q capacity 2, and semantic memory capacity 2, the continuous world selected `move-right` for agent 2 at step 6, while the restored world selected `collect`. Sorted JSON object keys discarded insertion order that drives Q and memory eviction. A separate injected failure after action selection left policy decision instrumentation advanced even though the round clock and world state rolled back. A red regression run failed 23 tests for the expected order/counter persistence defects.
